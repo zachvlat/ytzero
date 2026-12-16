@@ -336,7 +336,7 @@ registerFeedBuilderRoutes(api, { currentUserId, attachTags });
 
 registerLibraryRoutes(api, { currentUserId, attachTags, attachWatchedState });
 
-registerChildRoutes(api, { currentUserId, isAdmin, isChildLockEnabled, isSixDigitPin, verifyChildLockPin });
+registerChildRoutes(api, { canSwitchProfiles, currentUserId, isAdmin, isChildLockEnabled, isSixDigitPin, verifyChildLockPin });
 
 registerInsightRoutes(api, currentUserId);
 

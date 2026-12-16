@@ -1375,7 +1375,7 @@ export const de: Locale = {
     importTakeoutHint: "Importiere NewPipe-Abos oder Google-Takeout-Daten.",
     importPageDescription: "Lade einen Export hoch und prüfe, was hinzugefügt wird.",
     importUploadTitle: "NewPipe- oder Takeout-Export hier ablegen",
-    importUploadDescription: "Unterstützt NewPipe-JSON sowie ZIP, CSV, JSON und HTML aus Takeout.",
+    importUploadDescription: "Unterstützt NewPipe-JSON sowie ZIP, CSV, JSON und HTML aus Takeout. Maximal 128 MB.",
     importChooseFiles: "Dateien auswählen",
     importAnalyzing: "Export wird gelesen...",
     importSubscriptionsSection: "Kanal-Abos",

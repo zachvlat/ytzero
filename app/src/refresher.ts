@@ -32,7 +32,7 @@ const EXACT_DATE_BACKFILL_CONCURRENCY = 3;
 const VIDEO_MAINTENANCE_MAX_AGE_DAYS = videoMaintenanceMaxAgeDays();
 const VIDEO_MAINTENANCE_CUTOFF = `-${VIDEO_MAINTENANCE_MAX_AGE_DAYS} days`;
 
-async function feedRefreshCandidates(): Promise<RefreshCandidate[]> {
+async function feedRefreshCandidates(manualOnly = false): Promise<RefreshCandidate[]> {
   const channelRows = await database.prepare(`
     SELECT c.channel_id, c.added_at, c.last_refreshed_at,
            c.feed_refresh_attempted_at, c.feed_refresh_failures,
@@ -40,6 +40,7 @@ async function feedRefreshCandidates(): Promise<RefreshCandidate[]> {
     FROM channels c
     WHERE c.channel_id IN (SELECT channel_id FROM user_channels WHERE followed = 1)
       AND c.manual_status = 'active'
+      ${manualOnly ? "AND c.refresh_schedule_days IS NOT NULL AND c.refresh_schedule_time IS NOT NULL" : ""}
   `).all() as {
     channel_id: string;
     added_at: string | null;
@@ -68,7 +69,7 @@ async function feedRefreshCandidates(): Promise<RefreshCandidate[]> {
       lastRefreshedAt: row.last_refreshed_at,
       lastAttemptedAt: row.feed_refresh_attempted_at,
       consecutiveFailures: Number(row.feed_refresh_failures) || 0,
-      publishedAt: (await recentUploads.all(row.channel_id) as { published_at: string }[]).map((video) => video.published_at),
+      publishedAt: manualOnly ? [] : (await recentUploads.all(row.channel_id) as { published_at: string }[]).map((video) => video.published_at),
       manualSchedule,
       manualDue: manualSchedule ? manualScheduleIsDue(manualSchedule, row.feed_refresh_attempted_at, Date.now(), configuredTimeZone()) : false,
     };
@@ -326,8 +327,11 @@ const playlistSyncsInFlight = new Map<string, Promise<{ added: number; channelId
 export async function syncPlaylist(playlistId: string, userId?: number): Promise<{ added: number; channelId: string }> {
   const current = playlistSyncsInFlight.get(playlistId);
   if (current) return current;
-  await database.prepare("UPDATE channel_playlists SET sync_attempted_at = datetime('now') WHERE playlist_id = ?").run(playlistId);
-  const task = importPlaylistVideos(playlistId, true, userId).finally(() => playlistSyncsInFlight.delete(playlistId));
+  // Registered before the first await, so a second caller always joins this run.
+  const task = (async () => {
+    await database.prepare("UPDATE channel_playlists SET sync_attempted_at = datetime('now') WHERE playlist_id = ?").run(playlistId);
+    return importPlaylistVideos(playlistId, true, userId);
+  })().finally(() => playlistSyncsInFlight.delete(playlistId));
   playlistSyncsInFlight.set(playlistId, task);
   return task;
 }
@@ -958,6 +962,7 @@ export async function refreshAvatarsBatch(limit = 4) {
     log.info("avatars.skipped", { reason: "channel_sync_job_in_progress" });
     return 0;
   }
+  if (refreshing) return 0;
   const startedAt = Date.now();
   const rows = await database
     .prepare(
@@ -1299,7 +1304,7 @@ export async function refreshAll(options: { force?: boolean; manualOnly?: boolea
   try {
     // Any channel at least one profile follows. A channel followed by several
     // profiles is fetched once here (dedup), then surfaces in each feed.
-    const candidates = await feedRefreshCandidates();
+    const candidates = await feedRefreshCandidates(options.manualOnly);
     const selected = selectRefreshBatch(candidates, adaptiveRefreshOptions(options.force, candidates.length));
     const channels = options.manualOnly ? selected.filter((channel) => channel.reason === "manual") : selected;
     log.info("refresh.start", {
@@ -1381,6 +1386,7 @@ export async function refreshAllLiveStatuses(): Promise<void> {
     log.info("live.refresh_skipped", { reason: "channel_sync_job_in_progress" });
     return;
   }
+  if (refreshing) return; // both fetch the same channels; the next pass catches up
   const releaseMutation = beginMutation();
   if (!releaseMutation) return;
   liveRefreshing = true;

@@ -12,7 +12,7 @@ if (process.env[ISOLATION_FLAG] !== "1") {
 } else {
   const root = mkdtempSync(resolve(tmpdir(), "ytzero-notifications-batch-"));
   process.env.DB_PATH = resolve(root, "db", "source.db");
-  const { notifyChannelVideos } = await import("./notifications");
+  const { notifyChannelVideos, notifyFollowedPlaylistVideos } = await import("./notifications");
   const { db } = await import("./db");
 
   db.prepare("INSERT INTO users(id,name,sort_order) VALUES(2,'Two',2)").run();
@@ -47,6 +47,17 @@ if (process.env[ISOLATION_FLAG] !== "1") {
         channelThumbnail: "thumb",
       });
       expect(await notifyChannelVideos("UCbatch", ["batchvideo01", "batchvideo02"])).toBe(0);
+    });
+
+    test("playlist notifications use the same batch path", async () => {
+      db.prepare("INSERT INTO channel_playlists(playlist_id,channel_id,title) VALUES('PLbatch','UCbatch','Batch list')").run();
+      for (const id of [1, 2]) db.prepare("INSERT INTO user_followed_playlists(user_id,playlist_id,feed_from) VALUES(?,'PLbatch','2026-01-01')").run(id);
+      for (const [id, enabled] of [[1, 1], [2, 0]]) db.prepare("INSERT INTO notification_preferences(user_id,kind,source_id,enabled) VALUES(?,'playlist_video','',?)").run(id, enabled);
+      expect(await notifyFollowedPlaylistVideos("PLbatch", ["batchvideo01", "batchvideo02", "missingvideo1"])).toBe(2);
+      expect(await notifyFollowedPlaylistVideos("PLbatch", ["batchvideo01"])).toBe(0);
+      const row = db.prepare("SELECT user_id,payload,target FROM notifications WHERE dedupe_key='playlist_video:PLbatch:batchvideo01'").get() as { user_id: number; payload: string; target: string };
+      expect(row).toMatchObject({ user_id: 1, target: "/watch/batchvideo01/playlist/PLbatch" });
+      expect(JSON.parse(row.payload)).toMatchObject({ playlistTitle: "Batch list", channelTitle: "Batch channel" });
     });
   });
 }

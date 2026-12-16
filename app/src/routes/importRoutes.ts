@@ -34,7 +34,7 @@ export function registerImportRoutes(
 // Two phases: /import/analyze parses the upload (zip or loose files) and holds
 // it in an in-memory session; /import/commit applies only what the user picked.
 
-const MAX_ZIP_BYTES = 300 * 1024 * 1024;
+const MAX_ZIP_BYTES = 128 * 1024 * 1024; // Bun refuses bigger request bodies anyway
 
 const ensureImportedChannel = database.prepare(
   `INSERT INTO channels (channel_id, title, url, followed, external) VALUES (?, ?, ?, 0, 1)

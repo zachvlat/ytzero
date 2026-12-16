@@ -12,6 +12,7 @@ import {
 import { syncNextFollowedPlaylist, syncNextSubscribedChannel } from "./scheduledSync";
 import { runAutomaticUpdateChecks } from "./updates";
 import { backgroundTasksEnabled } from "./deploymentMode";
+import { cleanupImageCache } from "./imgcache";
 const FEED_REFRESH_BATCH_SIZE = 10;
 const FEED_REFRESH_FAIRNESS_SLOTS = 2;
 
@@ -21,9 +22,14 @@ const VIDEO_MAINTENANCE_MAX_AGE_DAYS = positiveNumber(process.env.VIDEO_MAINTENA
 export function startScheduler() {
   if (!backgroundTasksEnabled()) return;
   startChannelPostsScheduler();
-  setTimeout(() => runAutomaticUpdateChecks().catch(() => {}), 60_000);
   setInterval(() => runAutomaticUpdateChecks().catch(() => {}), 60_000);
   log.info("scheduler.update_checks", { pollIntervalMin: 1 });
+
+  const cleanImages = () => cleanupImageCache()
+    .then((removed) => { if (removed > 0) log.info("imgcache.cleaned", { removed }); })
+    .catch((e) => log.error("imgcache.cleanup_failed", { error: e instanceof Error ? e.message : String(e) }));
+  setTimeout(cleanImages, 10 * 60_000);
+  setInterval(cleanImages, 24 * 60 * 60_000);
 
   const refreshIntervalMin = positiveNumber(process.env.REFRESH_INTERVAL_MINUTES, 5);
   setTimeout(() => refreshAll().catch((e) => log.error("refresh.cron_failed", { error: e instanceof Error ? e.message : String(e) })), 3_000);

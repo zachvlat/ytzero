@@ -236,9 +236,24 @@ export async function deliverNotification(
   }
 }
 
-/** Fire-and-forget wrapper used by `createNotification`. */
+const MAX_PARALLEL_DELIVERIES = 5;
+const waitingDeliveries: Array<() => Promise<unknown>> = [];
+let runningDeliveries = 0;
+
+function startDeliveries(): void {
+  while (runningDeliveries < MAX_PARALLEL_DELIVERIES && waitingDeliveries.length > 0) {
+    runningDeliveries++;
+    void waitingDeliveries.shift()!().catch(() => {}).finally(() => {
+      runningDeliveries--;
+      startDeliveries();
+    });
+  }
+}
+
+/** Fire-and-forget. Queued, so a big sync does not open thousands of requests at once. */
 export function deliverNotificationInBackground(userId: number, kind: string, payload: Record<string, unknown>, target: string): void {
-  void deliverNotification(userId, kind, payload, target).catch(() => {});
+  waitingDeliveries.push(() => deliverNotification(userId, kind, payload, target));
+  startDeliveries();
 }
 
 /**

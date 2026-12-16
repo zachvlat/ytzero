@@ -1466,7 +1466,7 @@ export const ja: Locale = {
     "importTakeoutHint": "NewPipeサブスクリプションまたはGoogleテイクアウトデータをインポートします。",
     "importPageDescription": "エクスポートをアップロードし、追加するものを確認します。",
     "importUploadTitle": "ここにNewPipeまたはテイクアウトのエクスポートをドロップ",
-    "importUploadDescription": "NewPipe JSONとテイクアウトZIP、CSV、JSON、HTMLをサポートしています。",
+    "importUploadDescription": "NewPipe JSONとテイクアウトZIP、CSV、JSON、HTMLをサポートしています。最大128 MB。",
     "importChooseFiles": "ファイルの選択",
     "importAnalyzing": "輸出を読む...",
     "importSubscriptionsSection": "チャネルサブスクリプション",

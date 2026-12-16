@@ -111,13 +111,13 @@ api.post("/auth/password/login", async (c) => {
   // rotating the username must not buy fresh guesses.
   const attemptKey = passwordAttemptKey(c, method === "shared" ? "shared" : username);
   if (passwordLoginBlocked(attemptKey)) return c.json({ error: "too many attempts" }, 429);
+  // Counted before the slow hash check, so parallel guesses cannot all slip past the limit.
+  recordPasswordFailure(attemptKey);
   if (method === "shared") {
     if (sharedUsername && String(username ?? "") !== sharedUsername) {
-      recordPasswordFailure(attemptKey);
       return c.json({ error: "invalid credentials" }, 401);
     }
     if (!(await sharedAuth.verifyPassword(String(password ?? "")))) {
-      recordPasswordFailure(attemptKey);
       return c.json({ error: "invalid credentials" }, 401);
     }
     passwordFailures.delete(attemptKey);
@@ -128,7 +128,6 @@ api.post("/auth/password/login", async (c) => {
   if (method === "per_profile") {
     const row = await database.prepare("SELECT * FROM users WHERE username = ? COLLATE NOCASE").get(String(username ?? "")) as UserRow | null;
     if (!row?.password_hash || !(await sharedAuth.verifyHash(String(password ?? ""), row.password_hash))) {
-      recordPasswordFailure(attemptKey);
       return c.json({ error: "invalid credentials" }, 401);
     }
     passwordFailures.delete(attemptKey);
@@ -367,6 +366,10 @@ api.put("/auth/config", async (c) => {
   return c.json({ ok: true });
 });
 
+/** A changed password must end every session except the one that changed it. */
+const revokeOtherSessions = (c: ApiContext, userId: number) =>
+  database.prepare("DELETE FROM auth_sessions WHERE user_id = ? AND token <> ?").run(userId, sessionToken(c) ?? "");
+
 api.post("/auth/per-profile/credentials/:id", async (c) => {
   if (!isPrimaryUser(c)) return c.json({ error: "primary only" }, 403);
   const targetId = Number(c.req.param("id"));
@@ -386,6 +389,7 @@ api.post("/auth/per-profile/credentials/:id", async (c) => {
       if (entry.row.id === targetId) await database.prepare("UPDATE users SET username = ?, password_hash = ? WHERE id = ?").run(entry.username, passwordHash, entry.row.id);
       else await database.prepare("UPDATE users SET username = ? WHERE id = ?").run(entry.username, entry.row.id);
     }
+    await revokeOtherSessions(c, targetId);
   })();
   const targetEntry = prepared.find((entry) => entry.row.id === targetId)!;
   log.info("auth.per_profile_credentials_generated", { id: targetId });
@@ -403,6 +407,7 @@ api.put("/auth/profile/password", async (c) => {
   const next = String(new_password ?? "");
   if (next.length < 8 || next.length > 200) return c.json({ error: "new password must contain 8 to 200 characters" }, 400);
   await database.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(await sharedAuth.hashPassword(next), id);
+  await revokeOtherSessions(c, id);
   log.info("auth.profile_password_changed", { id });
   return c.json({ ok: true });
 });

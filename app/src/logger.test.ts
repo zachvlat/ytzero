@@ -44,6 +44,19 @@ describe("daily log rotation", () => {
     expect(existsSync(join(dirname(path), "ytzero-2026-07-26.1.log"))).toBe(true);
   });
 
+  test("deletes archives older than two weeks and nothing else", () => {
+    const path = tempLogPath();
+    const file = (name: string) => join(dirname(path), name);
+    writeFileSync(path, "yesterday\n");
+    for (const name of ["ytzero-2026-07-01.log", "ytzero-2026-07-01.1.log", "ytzero-2026-07-20.log", "ytzero-notes.log", "other-2020-01-01.log"]) writeFileSync(file(name), "x");
+
+    rotateDailyLog(path, "2026-07-27", "2026-07-26");
+
+    expect(existsSync(file("ytzero-2026-07-01.log"))).toBe(false);
+    expect(existsSync(file("ytzero-2026-07-01.1.log"))).toBe(false);
+    for (const name of ["ytzero-2026-07-20.log", "ytzero-notes.log", "other-2020-01-01.log"]) expect(existsSync(file(name))).toBe(true);
+  });
+
   test("uses the configured timezone when recovering the active day after restart", () => {
     const path = tempLogPath();
     writeFileSync(path, "after local midnight\n");

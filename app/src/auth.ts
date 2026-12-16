@@ -283,6 +283,11 @@ async function allLoginCreds(): Promise<CredRow[]> {
   return database.prepare("SELECT * FROM webauthn_credentials WHERE user_id IS NOT NULL").all<CredRow>();
 }
 
+/** Shared sign-in takes only ownerless keys, per-profile sign-in only keys owned by a profile. */
+export function passkeyAllowed(method: string, ownerId: number | null): boolean {
+  return method === "shared" ? ownerId === null : method === "per_profile" && ownerId !== null;
+}
+
 export async function passkeyLoginVerify(
   c: any,
   flowId: string | undefined,
@@ -294,9 +299,7 @@ export async function passkeyLoginVerify(
     .prepare("SELECT * FROM webauthn_credentials WHERE credential_id = ?")
     .get<CredRow>(response.id);
   if (!cred) throw new Error("unknown credential");
-  // Passkeys only work while passkey methods are active, and a shared (ownerless) key must not open whole-account access under 'per_profile'.
-  const method = authMethod();
-  if ((method !== "shared" && method !== "per_profile") || (method === "per_profile" && cred.user_id === null)) {
+  if (!passkeyAllowed(authMethod(), cred.user_id)) {
     throw new Error("credential not valid for the current sign-in method");
   }
   const verification = await verifyAuthenticationResponse({
@@ -460,7 +463,7 @@ export function isTrustedProxyPeer(address: string | undefined, trusted = proces
   return /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip) || ip === "::1" || /^f[cd]/i.test(ip);
 }
 
-function requestPeerAddress(c: any): string | undefined {
+export function requestPeerAddress(c: any): string | undefined {
   try { return getConnInfo(c).remote.address; } catch { return undefined; }
 }
 

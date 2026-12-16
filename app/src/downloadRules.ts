@@ -376,10 +376,15 @@ export async function restoreDownloadRules(userId: number, values: unknown): Pro
   for (const value of values.slice(0, 500)) {
     if (!value || typeof value !== "object") continue;
     const input = value as Partial<DownloadRule>;
-    const uuid = typeof input.portable_uuid === "string" && /^[0-9a-f-]{36}$/i.test(input.portable_uuid)
+    let uuid = typeof input.portable_uuid === "string" && /^[0-9a-f-]{36}$/i.test(input.portable_uuid)
       ? input.portable_uuid
       : crypto.randomUUID();
-    const existing = await database.prepare("SELECT id FROM download_rules WHERE portable_uuid=? AND user_id=?").get(uuid, userId) as { id: number } | null;
+    let existing = await database.prepare("SELECT id FROM download_rules WHERE portable_uuid=? AND user_id=?").get(uuid, userId) as { id: number } | null;
+    if (!existing && await database.prepare("SELECT 1 FROM download_rules WHERE portable_uuid=?").get(uuid)) {
+      // Another profile's rule: keep it, and reuse this profile's copy from an earlier restore.
+      uuid = crypto.randomUUID();
+      existing = await database.prepare("SELECT id FROM download_rules WHERE user_id=? AND name=?").get(userId, String(input.name ?? "").trim()) as { id: number } | null;
+    }
     if (existing) {
       await updateDownloadRule(userId, existing.id, input);
       continue;

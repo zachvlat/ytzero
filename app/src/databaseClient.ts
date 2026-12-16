@@ -62,30 +62,10 @@ export function postgresQuery(sql: string): string {
   return translated;
 }
 
-const KNOWN_INTEGER_COLUMNS = new Set([
-  "id", "user_id", "tag_id", "local_id", "sort_order", "hour", "rank", "attempts", "priority",
-  "is_owner", "is_child", "is_short", "is_private", "is_unavailable", "published_at_approximate", "members_only",
-  "enabled", "followed", "include_in_feed", "filter_only", "watched", "is_watched", "liked", "external", "pinned",
-  "tubearchivist_available",
-  "hide_members_only_from_feed", "hide_members_only_on_channel", "auto_download_min_duration_override",
-  "feed_refresh_failures", "count", "n",
-  "profile_id", "post_author_user_id", "like_count", "comments_count",
-]);
-
-function normalizeIntegerColumns<T>(rows: T, columns: readonly any[] | undefined): T {
-  if (!Array.isArray(rows)) return rows;
-  const integerNames = new Set(columns?.filter((column) => [20, 21, 23].includes(Number(column.type ?? column.dataType ?? column.dataTypeID))).map((column) => column.name) ?? []);
+/** PostgreSQL BIGINT columns arrive as BigInt; the application works with plain numbers. */
+function bigIntsToNumbers<T>(rows: T[]): T[] {
   for (const row of rows as Record<string, unknown>[]) {
-    for (const name of Object.keys(row)) {
-      if (!integerNames.has(name) && !KNOWN_INTEGER_COLUMNS.has(name)) continue;
-      const value = row[name];
-      if (typeof value === "string" && /^-?\d+$/.test(value)) {
-        const number = Number(value);
-        if (Number.isSafeInteger(number)) row[name] = number;
-      } else if (typeof value === "bigint" && value <= BigInt(Number.MAX_SAFE_INTEGER) && value >= BigInt(Number.MIN_SAFE_INTEGER)) {
-        row[name] = Number(value);
-      }
-    }
+    for (const name of Object.keys(row)) if (typeof row[name] === "bigint") row[name] = Number(row[name]);
   }
   return rows;
 }
@@ -94,12 +74,15 @@ export class AsyncDatabaseClient {
   readonly engine: DatabaseEngine;
   readonly #root: SQL;
   readonly #transaction = new AsyncLocalStorage<SQL>();
+  #lastTransaction: Promise<unknown> = Promise.resolve();
 
   constructor(engine: DatabaseEngine, url: string) {
     this.engine = engine;
     this.#root = engine === "sqlite"
       ? new SQL(url, { adapter: "sqlite", create: true, strict: true })
-      : new SQL(url, { max: 10, bigint: false });
+      // Without this BIGINT arrives as text, and "1" === 1 is false.
+      // Bun 1.3 hangs or fails on named prepared statements when many queries run at once.
+      : new SQL(url, { max: 10, bigint: true, prepare: false });
   }
 
   #sql(): SQL {
@@ -114,22 +97,17 @@ export class AsyncDatabaseClient {
   prepare(source: string): AsyncStatement {
     return {
       get: async <T>(...params: unknown[]) => {
-        const result = this.#query(source, params);
-        const raw = await result;
-        const rows = normalizeIntegerColumns(raw, (raw as any).columns) as T[];
-        return rows[0] ?? null;
+        return bigIntsToNumbers<T>(await this.#query(source, params))[0] ?? null;
       },
       all: async <T>(...params: unknown[]) => {
-        const result = this.#query(source, params);
-        const raw = await result;
-        return normalizeIntegerColumns(raw, (raw as any).columns) as T[];
+        return bigIntsToNumbers<T>(await this.#query(source, params));
       },
       run: async (...params: unknown[]) => {
         const result = this.#query(source, params);
         const rows = await result;
         return {
           changes: Number((rows as any).count ?? (rows as any).affectedRows ?? 0),
-          lastInsertRowid: (rows as any).lastInsertRowid ?? (rows[0] as any)?.id ?? null,
+          lastInsertRowid: (rows as any).lastInsertRowid ?? bigIntsToNumbers<any>(rows)[0]?.id ?? null,
         };
       },
     };
@@ -147,7 +125,12 @@ export class AsyncDatabaseClient {
   transaction<Args extends unknown[], Result>(callback: (...args: Args) => Result | Promise<Result>): (...args: Args) => Promise<Result> {
     return async (...args: Args) => {
       if (this.#transaction.getStore()) return await callback(...args);
-      return this.#root.begin((tx) => this.#transaction.run(tx, () => callback(...args))) as Promise<Result>;
+      const begin = () => this.#root.begin((tx) => this.#transaction.run(tx, () => callback(...args))) as Promise<Result>;
+      if (this.engine === "postgres") return begin();
+      // SQLite has one connection and cannot hold two open transactions, so each waits its turn.
+      const result = this.#lastTransaction.then(begin);
+      this.#lastTransaction = result.catch(() => {});
+      return result;
     };
   }
 

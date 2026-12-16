@@ -14,6 +14,7 @@ type ApiContext = Context<ApiEnvironment>;
 export function registerChildRoutes(
   api: Api,
   access: {
+    canSwitchProfiles: () => boolean;
     currentUserId: (context: ApiContext) => number;
     isAdmin: (context: ApiContext) => boolean;
     isChildLockEnabled: () => boolean;
@@ -21,7 +22,11 @@ export function registerChildRoutes(
     verifyChildLockPin: (pin: string) => Promise<boolean>;
   },
 ): void {
-  const { currentUserId, isAdmin, isChildLockEnabled, isSixDigitPin, verifyChildLockPin } = access;
+  const { canSwitchProfiles, currentUserId, isAdmin, isChildLockEnabled, isSixDigitPin, verifyChildLockPin } = access;
+
+  // Logins bound to one profile need an administrator. Where profiles can be
+  // switched freely, any adult profile already is the parent's.
+  const isParent = async (c: ApiContext) => isAdmin(c) || (canSwitchProfiles() && !await isChildUser(currentUserId(c)));
 
   // Approvals are confirmed with the app-wide child lock PIN, so the child
   // can't approve their own request from an unattended parent screen. Wrong
@@ -45,7 +50,7 @@ export function registerChildRoutes(
 api.get("/child/status", async (c) => c.json(await childStatus(currentUserId(c))));
 
 api.get("/child/now-watching", async (c) => {
-  if (await isChildUser(currentUserId(c))) return c.json({ watching: [] });
+  if (!await isParent(c)) return c.json({ watching: [] });
   const active = await activeChildPlayback();
   if (active.length === 0) return c.json({ watching: [] });
   const rows = (await Promise.all(active.map(async ({ userId, videoId }) => {
@@ -70,7 +75,7 @@ api.get("/child/now-watching", async (c) => {
 });
 
 api.post("/child/now-watching/:id/stop", async (c) => {
-  if (await isChildUser(currentUserId(c))) return c.json({ error: "not allowed" }, 403);
+  if (!await isParent(c)) return c.json({ error: "not allowed" }, 403);
   const childId = Number(c.req.param("id"));
   if (!Number.isInteger(childId) || !await isChildUser(childId)) return c.json({ error: "not found" }, 404);
   await lockChildByParent(childId);
@@ -100,7 +105,7 @@ api.post("/child/time-request", async (c) => {
 
 // Pending requests, for parent (non-child) profiles.
 api.get("/child/time-requests", async (c) => {
-  if (await isChildUser(currentUserId(c))) return c.json({ requests: [] });
+  if (!await isParent(c)) return c.json({ requests: [] });
   const rows = await database.prepare(
     `SELECT r.id, r.user_id, r.video_id, r.created_at, u.name, u.avatar, u.avatar_color
      FROM child_time_requests r JOIN users u ON u.id = r.user_id
@@ -123,7 +128,7 @@ api.get("/child/time-requests", async (c) => {
 });
 
 api.post("/child/time-requests/:id/resolve", async (c) => {
-  if (await isChildUser(currentUserId(c))) return c.json({ error: "not allowed" }, 403);
+  if (!await isParent(c)) return c.json({ error: "not allowed" }, 403);
   const reqId = Number(c.req.param("id"));
   const request = await database.prepare(
     "SELECT * FROM child_time_requests WHERE id = ? AND status = 'pending'"
@@ -132,7 +137,7 @@ api.post("/child/time-requests/:id/resolve", async (c) => {
   const { action, grant, pin } = await c.req.json().catch(() => ({}));
 
   if (action === "dismiss") {
-    await database.prepare("UPDATE child_time_requests SET status = 'dismissed', resolved_at = datetime('now') WHERE id = ?").run(reqId);
+    await database.prepare("UPDATE child_time_requests SET status = 'dismissed', resolved_at = datetime('now') WHERE id = ? AND status = 'pending'").run(reqId);
     publishAppEvent("child-requests");
     return c.json({ ok: true });
   }
@@ -141,10 +146,15 @@ api.post("/child/time-requests/:id/resolve", async (c) => {
   if (!await confirmApproval(request.user_id, pin)) {
     return c.json({ error: "invalid PIN", pin_locked: isPinLocked(request.user_id) }, 401);
   }
-  await applyGrant(request.user_id, grant as ChildGrant, request.video_id);
-  await database.prepare(
-    "UPDATE child_time_requests SET status = 'approved', grant_type = ?, resolved_at = datetime('now') WHERE id = ?"
-  ).run(grant, reqId);
+  // Claim first: only the parent whose update lands adds the time.
+  const granted = await database.transaction(async () => {
+    const claimed = await database.prepare(
+      "UPDATE child_time_requests SET status = 'approved', grant_type = ?, resolved_at = datetime('now') WHERE id = ? AND status = 'pending'"
+    ).run(grant, reqId);
+    if (claimed.changes) await applyGrant(request.user_id, grant as ChildGrant, request.video_id);
+    return claimed.changes > 0;
+  })();
+  if (!granted) return c.json({ error: "not found" }, 404);
   publishAppEvent("child-status");
   publishAppEvent("child-watching");
   publishAppEvent("child-requests");
@@ -209,7 +219,7 @@ api.get("/child/download-request", async (c) => {
 // Waiting requests plus the recent decisions, for parent (non-child) profiles.
 api.get("/child/download-requests", async (c) => {
   const uid = currentUserId(c);
-  if (await isChildUser(uid)) return c.json({ requests: [], history: [], monitor_visible: false });
+  if (!await isParent(c)) return c.json({ requests: [], history: [], monitor_visible: false });
   const requiresPin = isChildLockEnabled();
   const [pending, history] = await Promise.all([
     listChildDownloadRequests("pending"),
@@ -225,7 +235,7 @@ api.get("/child/download-requests", async (c) => {
 });
 
 api.post("/child/download-requests/:id/resolve", async (c) => {
-  if (await isChildUser(currentUserId(c))) return c.json({ error: "not allowed" }, 403);
+  if (!await isParent(c)) return c.json({ error: "not allowed" }, 403);
   const requestId = Number(c.req.param("id"));
   if (!Number.isInteger(requestId)) return c.json({ error: "not found" }, 404);
   const request = await database.prepare(

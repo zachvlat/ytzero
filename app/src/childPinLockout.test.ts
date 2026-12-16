@@ -34,6 +34,16 @@ describe("child PIN lockout", () => {
     expect(result.switchWhileLocked).toBe(401);
   });
 
+  test("two parents approving together add the time once", () => {
+    expect(result.raceStatuses).toEqual([200, 404]);
+    expect(result.raceGranted).toBe(900);
+  });
+
+  test("with profile logins only an administrator controls children", () => {
+    expect(result.guestStop).toBe(403);
+    expect(result.ownerStop).toBe(200);
+  });
+
   test("admin unlock restores PIN verification", () => {
     expect(result.unlockStatus).toBe(200);
     expect(result.switchAfterUnlock).toBe(200);

@@ -105,7 +105,7 @@ export function registerPublicShareManagementRoutes(api: Api, access: PublicShar
     const resourceId = String(body.resource_id).trim();
     if (!resourceId || resourceId.length > 160) return c.json({ error: "invalid resource" }, 400);
     try {
-      const share = await createPublicShare(currentUserId(c), body.resource_type, resourceId);
+      const share = await createPublicShare(currentUserId(c), body.resource_type, resourceId, c.get("permissionGroupUuid") ?? null);
       const enabled = await publicSharingEnabled();
       c.header("Cache-Control", "private, no-store");
       return c.json({ share: await serializeShare(c, share, enabled, false) }, 201);

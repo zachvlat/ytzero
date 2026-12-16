@@ -17,6 +17,8 @@ export interface PublicShareRow {
   allow_local_media: number;
   created_at: string;
   updated_at: string;
+  /** Role from OIDC or the proxy that allowed this link; anonymous visitors have no session to ask. */
+  permission_group_uuid: string | null;
   owner_name?: string;
 }
 
@@ -91,13 +93,13 @@ export async function setPublicSharingEnabled(enabled: boolean): Promise<void> {
 
 /** Public requests have no session. Only durable profile administrator grants
  * can bypass the profile permission during later bearer-link resolution. */
-export async function profileCanPublishPublicShares(userId: number): Promise<boolean> {
+export async function profileCanPublishPublicShares(userId: number, permissionGroupUuid: string | null = null): Promise<boolean> {
   const row = await database.prepare(`
     SELECT id,is_admin,(SELECT MIN(id) FROM users) AS primary_id FROM users WHERE id=?
   `).get<{ id: number; is_admin: number; primary_id: number }>(userId);
   if (!row) return false;
   if (row.id === row.primary_id || row.is_admin === 1) return true;
-  return hasPermission(userId, "public_sharing");
+  return hasPermission(userId, "public_sharing", false, permissionGroupUuid);
 }
 
 async function resourceSummary(ownerUserId: number, resourceType: PublicShareResourceType, resourceId: string): Promise<PublicShareResourceSummary | null> {
@@ -159,10 +161,10 @@ async function removeTerminatedShares(): Promise<void> {
 export async function resolvePublicShare(token: string): Promise<ResolvedPublicShare | null> {
   if (!PUBLIC_SHARE_TOKEN_PATTERN.test(token) || !await publicSharingEnabled()) return null;
   const share = await database.prepare(`
-    SELECT id,token,owner_user_id,resource_type,resource_id,allow_local_media,created_at,updated_at
+    SELECT id,token,owner_user_id,resource_type,resource_id,allow_local_media,created_at,updated_at,permission_group_uuid
     FROM public_shares WHERE token=?
   `).get<PublicShareRow>(token);
-  if (!share || await removeTerminatedShare(share) || !await profileCanPublishPublicShares(share.owner_user_id)) return null;
+  if (!share || await removeTerminatedShare(share) || !await profileCanPublishPublicShares(share.owner_user_id, share.permission_group_uuid)) return null;
   const resource = await resourceSummary(share.owner_user_id, share.resource_type, share.resource_id);
   if (!resource) {
     await removeTerminatedShare(share);
@@ -273,7 +275,7 @@ export async function listManagedPublicShares(ownerUserId: number, administrator
   if (prioritizeOwner) params.push(ownerUserId);
   return database.prepare(`
     SELECT share.id,share.token,share.owner_user_id,share.resource_type,share.resource_id,
-           share.allow_local_media,share.created_at,share.updated_at,owner.name AS owner_name
+           share.allow_local_media,share.created_at,share.updated_at,share.permission_group_uuid,owner.name AS owner_name
     FROM public_shares share JOIN users owner ON owner.id=share.owner_user_id
     WHERE ${where.join(" AND ")}
     ORDER BY ${prioritizeOwner ? "CASE WHEN share.owner_user_id=? THEN 0 ELSE 1 END," : ""} share.created_at DESC,share.id
@@ -282,33 +284,36 @@ export async function listManagedPublicShares(ownerUserId: number, administrator
 
 export async function managedPublicShare(id: string): Promise<PublicShareRow | null> {
   const share = await database.prepare(`
-    SELECT id,token,owner_user_id,resource_type,resource_id,allow_local_media,created_at,updated_at
+    SELECT id,token,owner_user_id,resource_type,resource_id,allow_local_media,created_at,updated_at,permission_group_uuid
     FROM public_shares WHERE id=?
   `).get<PublicShareRow>(id);
   return share && !await removeTerminatedShare(share) ? share : null;
 }
 
-export async function createPublicShare(ownerUserId: number, resourceType: PublicShareResourceType, resourceId: string): Promise<PublicShareRow> {
+export async function createPublicShare(ownerUserId: number, resourceType: PublicShareResourceType, resourceId: string, permissionGroupUuid: string | null = null): Promise<PublicShareRow> {
   if (!await publicSharingEnabled()) throw new PublicShareError(409, "public_sharing_disabled", "public sharing is disabled");
-  if (!await profileCanPublishPublicShares(ownerUserId)) {
+  if (!await profileCanPublishPublicShares(ownerUserId, permissionGroupUuid)) {
     throw new PublicShareError(403, "public_sharing_permission_denied", "profile cannot publish public shares");
   }
   if (!await publicShareResourceIsValid(ownerUserId, resourceType, resourceId)) {
     throw new PublicShareError(409, "public_share_resource_unavailable", "resource cannot be shared");
   }
   const existing = await database.prepare(`
-    SELECT id,token,owner_user_id,resource_type,resource_id,allow_local_media,created_at,updated_at
+    SELECT id,token,owner_user_id,resource_type,resource_id,allow_local_media,created_at,updated_at,permission_group_uuid
     FROM public_shares WHERE owner_user_id=? AND resource_type=? AND resource_id=?
   `).get<PublicShareRow>(ownerUserId, resourceType, resourceId);
-  if (existing) return existing;
+  if (existing) {
+    if (existing.permission_group_uuid !== permissionGroupUuid) await database.prepare("UPDATE public_shares SET permission_group_uuid=? WHERE id=?").run(permissionGroupUuid, existing.id);
+    return { ...existing, permission_group_uuid: permissionGroupUuid };
+  }
   const id = crypto.randomUUID();
   const token = createPublicShareToken();
   const now = new Date().toISOString();
   return database.prepare(`
-    INSERT INTO public_shares(id,token,owner_user_id,resource_type,resource_id,allow_local_media,created_at,updated_at)
-    VALUES(?,?,?,?,?,0,?,?)
-    RETURNING id,token,owner_user_id,resource_type,resource_id,allow_local_media,created_at,updated_at
-  `).get<PublicShareRow>(id, token, ownerUserId, resourceType, resourceId, now, now) as Promise<PublicShareRow>;
+    INSERT INTO public_shares(id,token,owner_user_id,resource_type,resource_id,allow_local_media,created_at,updated_at,permission_group_uuid)
+    VALUES(?,?,?,?,?,0,?,?,?)
+    RETURNING id,token,owner_user_id,resource_type,resource_id,allow_local_media,created_at,updated_at,permission_group_uuid
+  `).get<PublicShareRow>(id, token, ownerUserId, resourceType, resourceId, now, now, permissionGroupUuid) as Promise<PublicShareRow>;
 }
 
 export async function rotatePublicShare(id: string): Promise<PublicShareRow | null> {
@@ -316,7 +321,7 @@ export async function rotatePublicShare(id: string): Promise<PublicShareRow | nu
   const now = new Date().toISOString();
   return database.prepare(`
     UPDATE public_shares SET token=?,updated_at=? WHERE id=?
-    RETURNING id,token,owner_user_id,resource_type,resource_id,allow_local_media,created_at,updated_at
+    RETURNING id,token,owner_user_id,resource_type,resource_id,allow_local_media,created_at,updated_at,permission_group_uuid
   `).get<PublicShareRow>(token, now, id);
 }
 
@@ -328,7 +333,7 @@ export async function updatePublicShareLocalMedia(id: string, allowed: boolean):
   const now = new Date().toISOString();
   const share = await database.prepare(`
     UPDATE public_shares SET allow_local_media=?,token=?,updated_at=? WHERE id=?
-    RETURNING id,token,owner_user_id,resource_type,resource_id,allow_local_media,created_at,updated_at
+    RETURNING id,token,owner_user_id,resource_type,resource_id,allow_local_media,created_at,updated_at,permission_group_uuid
   `).get<PublicShareRow>(allowed ? 1 : 0, token, now, id);
   return { share, rotated };
 }
@@ -341,7 +346,7 @@ export async function deletePublicShare(id: string): Promise<boolean> {
 export async function publicShareStatus(share: PublicShareRow, policyEnabled: boolean): Promise<{ active: boolean; reason: string | null; resource: PublicShareResourceSummary | null }> {
   const resource = await resourceSummary(share.owner_user_id, share.resource_type, share.resource_id);
   if (!policyEnabled) return { active: false, reason: "policy_disabled", resource };
-  if (!await profileCanPublishPublicShares(share.owner_user_id)) return { active: false, reason: "permission_suspended", resource };
+  if (!await profileCanPublishPublicShares(share.owner_user_id, share.permission_group_uuid)) return { active: false, reason: "permission_suspended", resource };
   if (!resource) return { active: false, reason: "resource_unavailable", resource: null };
   return { active: true, reason: null, resource };
 }

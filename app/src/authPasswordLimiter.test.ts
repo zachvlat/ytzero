@@ -27,6 +27,10 @@ describe("password login attempt limiter", () => {
     expect(result.blocked).toBe(429);
   });
 
+  test("parallel guesses cannot slip past the limit", () => {
+    expect(result.burstChecked).toBe(5);
+  });
+
   test("expires after 15 minutes and counts new failures again", () => {
     expect(result.afterWindow).toBe(200);
     expect(result.countsAgain).toBe(401);

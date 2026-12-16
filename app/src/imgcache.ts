@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import { database } from "./database";
+import "./db"; // the first PostgreSQL start needs an empty database, so the schema goes before our table
 import { isAllowedRemoteImageUrl, isValidImagePayload, videoIdFromThumbnailUrl } from "./imageCachePolicy";
 import { imageCacheTableSql, POSTGRES_IMAGE_CACHE_TIMESTAMP_MIGRATION } from "./imageCacheSchema";
 
@@ -192,4 +193,31 @@ export async function getCachedImage(url: string): Promise<CachedImage | null> {
   const fresh = await refresh(url);
   if (fresh) return { path: fresh.path, contentType: fresh.content_type };
   return null;
+}
+
+const UNUSED_AFTER_MS = 90 * 86_400_000;
+
+/**
+ * Delete images nobody has asked for in 90 days. Artwork of library videos
+ * stays: it is kept on purpose and may no longer exist on YouTube.
+ */
+export async function cleanupImageCache(now = Date.now()): Promise<number> {
+  const stale = await database.prepare("SELECT url, path, last_try_at FROM image_cache WHERE last_try_at < ?")
+    .all<Pick<Row, "url" | "path" | "last_try_at">>(now - UNUSED_AFTER_MS);
+  let removed = 0;
+  for (let offset = 0; offset < stale.length; offset += 400) {
+    const batch = stale.slice(offset, offset + 400).map((row) => ({ ...row, videoId: videoIdFromThumbnailUrl(row.url) }));
+    const ids = batch.flatMap((row) => row.videoId ? [row.videoId] : []);
+    const library = new Set(ids.length
+      ? (await database.prepare(`SELECT video_id FROM videos WHERE video_id IN (${ids.map(() => "?").join(",")})`).all<{ video_id: string }>(...ids)).map((row) => row.video_id)
+      : []);
+    for (const row of batch) {
+      if ((row.videoId && library.has(row.videoId)) || inflight.has(row.url)) continue;
+      const deleted = await database.prepare("DELETE FROM image_cache WHERE url = ? AND last_try_at = ?").run(row.url, row.last_try_at);
+      if (!deleted.changes) continue;
+      try { unlinkSync(row.path); } catch {}
+      removed++;
+    }
+  }
+  return removed;
 }

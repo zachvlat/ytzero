@@ -56,7 +56,26 @@ const correctAfterUnlock = await resolve("246802");
 const requestAfterUnlock = await database.prepare("SELECT status FROM child_time_requests WHERE id = ?")
   .get<{ status: string }>(requestId);
 
+await setSetting("child_lock_enabled", "0");
+const raceId = (await database.prepare("INSERT INTO child_time_requests (user_id, video_id) VALUES (?, 'kid-video') RETURNING id").get<{ id: number }>(childId))!.id;
+const extra = async () => (await database.prepare("SELECT COALESCE(SUM(extra_seconds), 0) AS n FROM child_time_extras WHERE user_id = ?").get<{ n: number }>(childId))!.n;
+const extraBefore = await extra();
+const approve = (cookie: string) => api.request(`http://localhost/child/time-requests/${raceId}/resolve`, {
+  method: "POST", headers: { Cookie: cookie, "Content-Type": "application/json" }, body: JSON.stringify({ action: "approve", grant: "15m" }),
+});
+const raceStatuses = (await Promise.all([approve(parent), approve(parent)])).map((response) => response.status).sort();
+const raceGranted = await extra() - extraBefore;
+
+const { AUTH_SESSION_COOKIE, createSession } = await import("../src/auth");
+const guest = (await database.prepare("INSERT INTO users (name, portable_uuid) VALUES ('Guest', ?) RETURNING id").get<{ id: number }>(crypto.randomUUID()))!.id;
+await setSetting("auth_method", "per_profile");
+const as = async (id: number) => `${AUTH_SESSION_COOKIE}=${await createSession(id, "profile")}`;
+const stop = async (cookie: string) => (await api.request(`http://localhost/child/now-watching/${childId}/stop`, { method: "POST", headers: { Cookie: cookie } })).status;
+const guestStop = await stop(await as(guest));
+const ownerStop = await stop(await as(1));
+
 console.log("RESULT " + JSON.stringify({
+  raceStatuses, raceGranted, guestStop, ownerStop,
   childId,
   wrong,
   lockedStatus: { locked: lockedStatus.locked, lock_reason: lockedStatus.lock_reason },

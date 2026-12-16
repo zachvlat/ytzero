@@ -553,7 +553,7 @@ export async function downloadStats(userId: number, includeAllProfiles = false) 
   `).get(includeAllProfiles ? 1 : 0, userId) as { files: number; bytes: number };
   const queued = (await database.prepare("SELECT COUNT(DISTINCT d.video_id) AS n FROM downloads d JOIN download_owners owner ON owner.video_id=d.video_id WHERE d.status IN ('queued','downloading') AND (?=1 OR owner.user_id=?)").get(includeAllProfiles ? 1 : 0, userId) as { n: number }).n;
   const s = await dlSettings(userId);
-  return { files: row.files, bytes: row.bytes, queued, cap_bytes: s.max_storage_gb * 1024 ** 3 };
+  return { files: row.files, bytes: Number(row.bytes), queued, cap_bytes: s.max_storage_gb * 1024 ** 3 };
 }
 
 export async function downloadStatusSummary(userId: number) {
@@ -1032,7 +1032,7 @@ async function runDownload(userId: number, videoId: string, s: DlSettings) {
             void database.prepare("UPDATE downloads SET progress_percent=?, progress_total_bytes=?, progress_speed=?, worker_heartbeat_at_ms=? WHERE video_id=? AND status='downloading' AND worker_id=?")
               .run(job.percent, job.totalBytes, job.speed, Date.now(), videoId, DOWNLOAD_WORKER_ID)
               .catch((error) => log.warn("downloads.progress_persist_failed", { videoId, error: error instanceof Error ? error.message : String(error) }));
-            notifyDownloadChanged(videoId);
+            publishAppEvent("downloads", { videoId, progress: true });
           }
         }),
         readLines(proc.stderr as ReadableStream<Uint8Array>, (line) => {
@@ -1247,7 +1247,7 @@ export async function startDownloader() {
   // Queue mutations performed by an HTTP-only replica arrive through the
   // PostgreSQL event relay, so the worker can react without waiting for the
   // regular 30-second safety tick.
-  subscribeToAppEvents((event) => { if (event.topic === "downloads") kickDownloader(); });
+  subscribeToAppEvents((event) => { if (event.topic === "downloads" && !event.data?.progress) kickDownloader(); });
   const reportTickError = (error: unknown) => log.error("downloads.tick_failed", { error: error instanceof Error ? error.message : String(error) });
   setTimeout(() => tick().catch(reportTickError), 8_000);
   setInterval(() => tick().catch(reportTickError), TICK_INTERVAL_MS);

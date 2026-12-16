@@ -325,7 +325,12 @@ export async function createPortableBackup(input: { preset?: string; profiles?: 
     }
   }
   const manifest: BackupManifest = { format: BACKUP_FORMAT, formatVersion: BACKUP_FORMAT_VERSION, createdAt: new Date().toISOString(), appVersion: VERSION, sourceInstallationId: getSetting("installation_id")!, exportPreset: preset, profiles: profiles.map((row) => ({ id: row.portable_uuid, name: row.name, isChild: Boolean(row.is_child) })), sections: manifestSections };
-  return createZip([{ name: "manifest.json", bytes: json(manifest) }, ...entries]);
+  const archive = createZip([{ name: "manifest.json", bytes: json(manifest) }, ...entries]);
+  // Never hand out a file that restore would refuse.
+  if (archive.length > BACKUP_LIMITS.compressedBytes || entries.length >= BACKUP_LIMITS.entries || manifestSections.reduce((sum, section) => sum + section.records, 0) > BACKUP_LIMITS.records) {
+    throw new Error("backup is too large to restore; export fewer profiles or sections at a time");
+  }
+  return archive;
 }
 
 function parseJson(bytes: Uint8Array, name: string): any { try { return JSON.parse(decoder.decode(bytes)); } catch { throw new Error(`malformed JSON: ${name}`); } }
@@ -416,7 +421,6 @@ async function ensureChannels(rows: any[]) {
       .run(...batch.flatMap((row) => [row.channel_id, String(row.title ?? ""), String(row.url ?? ""), String(row.thumbnail ?? "")]));
   }
 }
-async function ensureVideo(row: any) { if (!row?.video_id || !row?.channel_id) return; await ensureChannel({ channel_id: row.channel_id }); await database.prepare("INSERT INTO videos (video_id,channel_id,title,description,thumbnail,published_at,live_status,duration,external) VALUES (?,?,?,?,?,?,?,?,1) ON CONFLICT(video_id) DO UPDATE SET title=CASE WHEN videos.title='' THEN excluded.title ELSE videos.title END").run(row.video_id, row.channel_id, String(row.title ?? ""), String(row.description ?? ""), String(row.thumbnail ?? ""), row.published_at ?? null, row.live_status ?? "none", row.duration ?? null); }
 async function ensureVideos(rows: any[]) {
   const valid = rows.filter((row) => typeof row?.video_id === "string" && row.video_id && typeof row?.channel_id === "string" && row.channel_id);
   await ensureChannels(valid.map((row) => ({ channel_id: row.channel_id })));
@@ -440,8 +444,16 @@ export async function commitPortableRestore(adminId: number, id: string, revisio
         .all(state.manifest.sourceInstallationId) as Array<{ object_type: string; source_uuid: string; local_id: number }>;
       const mappingCache = new Map(mappingRows.map((row) => [`${row.object_type}:${row.source_uuid}`, Number(row.local_id)]));
       const pendingMappings: Array<[string, string, number]> = [];
-      const mappedObject = (_sourceInstallationId: string, type: string, uuid: string) => mappingCache.get(`${type}:${uuid}`) ?? null;
-      const saveMapping = (_sourceInstallationId: string, type: string, uuid: string, localId: number) => {
+      // A remembered id may be deleted by now or belong to another profile, so ownership is checked before reuse.
+      const mappedObject = async (type: "tag" | "playlist", uuid: string, uid: number) => {
+        for (const key of [`${type}:${uid}:${uuid}`, `${type}:${uuid}`]) {
+          const id = mappingCache.get(key);
+          if (id && await database.prepare(`SELECT 1 FROM ${type === "tag" ? "tags" : "user_playlists"} WHERE id=? AND user_id=?`).get(id, uid)) return id;
+        }
+        return null;
+      };
+      const unusedUuid = async (table: "tags" | "user_playlists", uuid: string) => await database.prepare(`SELECT 1 FROM ${table} WHERE portable_uuid=?`).get(uuid) ? crypto.randomUUID() : uuid;
+      const saveMapping = (type: string, uuid: string, localId: number) => {
         mappingCache.set(`${type}:${uuid}`, localId);
         pendingMappings.push([type, uuid, localId]);
       };
@@ -449,11 +461,12 @@ export async function commitPortableRestore(adminId: number, id: string, revisio
       const needsProfiles = selected.has("profiles.index") || [...selected].some((sectionId) => SECTION_BY_ID.get(sectionId)?.scope === "profile");
       for (const source of needsProfiles ? profilesIndex : []) {
         const mapping = state.plan!.mappings[source.id]; if (!mapping || mapping.action === "skip") { counts.skipped++; continue; }
-        let uid: number | null = mapping.action === "merge" ? mapping.targetProfileId! : await mappedObject(state.manifest.sourceInstallationId, "profile", source.id);
+        let uid: number | null = mapping.action === "merge" ? mapping.targetProfileId! : mappingCache.get(`profile:${source.id}`) ?? null;
+        if (uid && !await database.prepare("SELECT 1 FROM users WHERE id=?").get(uid)) uid = null;
         if (!uid) uid = (await database.prepare("SELECT id FROM users WHERE portable_uuid=?").get(source.id) as any)?.id ?? null;
         if (!uid) { const order = (await database.prepare("SELECT COALESCE(MAX(sort_order),-1)+1 n FROM users").get() as any).n; uid = Number((await database.prepare("INSERT INTO users(name,avatar_color,sort_order,is_child,portable_uuid) VALUES(?,?,?,?,?) RETURNING id").run(String(source.name || "Restored profile"), String(source.color || "#7c5cff"), order, source.isChild ? 1 : 0, source.id)).lastInsertRowid); await assignDefaultPermissionGroup(uid); counts.created++; }
-        else { await database.prepare("UPDATE users SET name=?, avatar_color=?, is_child=? WHERE id=?").run(String(source.name || "Restored profile"), String(source.color || "#7c5cff"), source.isChild ? 1 : 0, uid); counts.updated++; }
-        await saveMapping(state.manifest.sourceInstallationId, "profile", source.id, uid); profileIds.set(source.id, uid);
+        else { await database.prepare("UPDATE users SET name=?, avatar_color=?, is_child=CASE WHEN id=(SELECT MIN(id) FROM users) THEN 0 ELSE ? END WHERE id=?").run(String(source.name || "Restored profile"), String(source.color || "#7c5cff"), source.isChild ? 1 : 0, uid); counts.updated++; }
+        saveMapping("profile", source.id, uid); profileIds.set(source.id, uid);
       }
       if (selected.has("instance.settings")) { const doc = data.get("instance.settings:"); for (const [key, value] of Object.entries(doc?.settings ?? {})) if (SAFE_GLOBAL_SETTINGS.has(key) && !SECRET_SETTING_KEYS.has(key)) await database.prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, portableGlobalSettingValue(key, value)); }
       if (selected.has("instance.access-control")) {
@@ -478,7 +491,7 @@ export async function commitPortableRestore(adminId: number, id: string, revisio
         const updateRows = [...new Map(rows.map((row: any) => [row.channel_id, row])).values()] as any[];
         for (const batch of chunks(updateRows)) {
           await database.prepare(`UPDATE channels SET custom_title=(CASE channel_id ${batch.map(() => "WHEN ? THEN ?").join(" ")} END),
-            auto_download_min_duration_override=(CASE channel_id ${batch.map(() => "WHEN ? THEN ?").join(" ")} END)
+            auto_download_min_duration_override=(CASE channel_id ${batch.map(() => "WHEN ? THEN CAST(? AS INTEGER)").join(" ")} END)
             WHERE channel_id IN (${batch.map(() => "?").join(",")})`)
             .run(...batch.flatMap((row) => [row.channel_id, row.custom_title ?? null, row.channel_id, Number.isInteger(row.auto_download_min_duration_override) ? row.auto_download_min_duration_override : null]), ...batch.map((row) => row.channel_id));
         }
@@ -505,7 +518,6 @@ export async function commitPortableRestore(adminId: number, id: string, revisio
         if (selected.has("profile.settings")) { const doc = get("profile.settings") ?? {}; if (state.plan!.strategy === "replace") await database.prepare(`DELETE FROM user_settings WHERE user_id=? AND key IN (${USER_SETTING_KEYS.map(() => "?").join(",")})`).run(uid, ...USER_SETTING_KEYS); const settingRows = Object.entries(doc.settings ?? {}).filter(([key]) => USER_SETTING_KEYS.includes(key) && key in SETTING_DEFAULTS);
         for (const batch of chunks(settingRows)) await database.prepare(`INSERT INTO user_settings(user_id,key,value) VALUES ${batch.map(() => "(?,?,?)").join(",")} ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value`)
           .run(...batch.flatMap(([key, value]) => [uid, key, portableUserSettingValue(key, value)])); for (const [pluginId, wrapped] of Object.entries(doc.plugins ?? {})) { if (pluginId === "downloads") { if (state.plan!.strategy === "replace") { await database.prepare("DELETE FROM download_settings WHERE user_id=?").run(uid); await database.prepare("DELETE FROM download_rules WHERE user_id=?").run(uid); } await restoreDownloadPreferences(uid,(wrapped as any)?.payload,typeof legacyDownloadsEnabled === "boolean" ? legacyDownloadsEnabled : undefined); continue; } const adapter=PLUGIN_BACKUP_ADAPTERS.find((item)=>item.id===pluginId&&item.scope==="profile"); if(adapter) await adapter.restore(uid,(wrapped as any)?.payload); else counts.warnings.push(`Plugin ${pluginId} is unavailable`); } }
-        if (selected.has("profile.feed-builder")) { const doc = get("profile.feed-builder"); if (doc && typeof doc === "object") { const config = normalizeFeedBuilderConfig(doc, Number((doc as any).revision) || 0); await database.prepare("INSERT INTO user_feed_configs(user_id,revision,config_json,updated_at) VALUES(?,?,?,datetime('now')) ON CONFLICT(user_id) DO UPDATE SET revision=excluded.revision,config_json=excluded.config_json,updated_at=excluded.updated_at").run(uid, config.revision, JSON.stringify({ ...config, revision: undefined })); } else if (state.plan!.strategy === "replace") await database.prepare("DELETE FROM user_feed_configs WHERE user_id=?").run(uid); }
         if (selected.has("profile.notification-preferences")) {
           if (state.plan!.strategy === "replace") await database.prepare("DELETE FROM notification_preferences WHERE user_id=?").run(uid);
           const rows = ((get("profile.notification-preferences") ?? []) as any[]).filter((row) => {
@@ -548,32 +560,36 @@ export async function commitPortableRestore(adminId: number, id: string, revisio
             ON CONFLICT(user_id,playlist_id) DO UPDATE SET feed_from=excluded.feed_from,include_in_feed=excluded.include_in_feed,offline_policy=excluded.offline_policy,download_quality=excluded.download_quality,video_sort=excluded.video_sort`)
             .run(...batch.flat());
         }
-        const tagIds = new Map<string, number>();
-        if (selected.has("profile.tags")) { const savedVisibility=(await database.prepare("SELECT value FROM user_settings WHERE user_id=? AND key=?").get(uid,TAG_FILTER_VISIBILITY_SETTING) as any)?.value, hiddenTagUuids=state.plan!.strategy==="replace"?new Set<string>():parseHiddenFilterTagUuids(savedVisibility); if (state.plan!.strategy === "replace") { await database.prepare("DELETE FROM notification_preferences WHERE user_id=? AND kind='tag_rule' AND source_id<>''").run(uid); await database.prepare("DELETE FROM tags WHERE user_id=?").run(uid); } for (const row of get("profile.tags") ?? []) { let tagId = await mappedObject(state.manifest.sourceInstallationId,"tag",row.uuid) ?? (await database.prepare("SELECT id FROM tags WHERE portable_uuid=? OR (user_id=? AND name=? COLLATE NOCASE) LIMIT 1").get(row.uuid,uid,row.name) as any)?.id; if (!tagId) tagId=Number((await database.prepare("INSERT INTO tags(name,color,filter_only,user_id,portable_uuid) VALUES(?,?,?,?,?) RETURNING id").run(String(row.name),String(row.color||"#7c5cff"),row.filterOnly?1:0,uid,row.uuid)).lastInsertRowid); else await database.prepare("UPDATE tags SET name=?,color=?,filter_only=? WHERE id=? AND user_id=?").run(row.name,row.color,row.filterOnly?1:0,tagId,uid); if(Object.hasOwn(row,"hiddenFromFilters")) row.hiddenFromFilters?hiddenTagUuids.add(row.uuid):hiddenTagUuids.delete(row.uuid); await saveMapping(state.manifest.sourceInstallationId,"tag",row.uuid,tagId); tagIds.set(row.uuid,tagId); for (const channelId of row.channels??[]) { await ensureChannel({channel_id:channelId}); await database.prepare("INSERT OR IGNORE INTO channel_tags(channel_id,tag_id) VALUES(?,?)").run(channelId,tagId); } for (const videoId of row.videos??[]) if (knownVideoIds.has(videoId)) await database.prepare("INSERT INTO video_tags(video_id,tag_id,source) VALUES(?,?,'manual') ON CONFLICT(video_id,tag_id) DO UPDATE SET source='manual'").run(videoId,tagId); } await database.prepare("INSERT INTO user_settings(user_id,key,value) VALUES(?,?,?) ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value").run(uid,TAG_FILTER_VISIBILITY_SETTING,serializeHiddenFilterTagUuids(hiddenTagUuids)); }
-        if (selected.has("profile.rules")) { if (state.plan!.strategy === "replace") { await database.prepare("DELETE FROM notification_preferences WHERE user_id=? AND kind='tag_rule' AND source_id<>''").run(uid); await database.prepare("DELETE FROM auto_tag_rules WHERE user_id=?").run(uid); } for (const row of get("profile.rules") ?? []) { if (row.type==="auto-tag") { const tagId=tagIds.get(row.tag_uuid)??await mappedObject(state.manifest.sourceInstallationId,"tag",row.tag_uuid); if (tagId && !await database.prepare("SELECT 1 FROM auto_tag_rules WHERE user_id=? AND tag_id=? AND lower(pattern)=lower(?) AND match_type=? AND field=?").get(uid,tagId,row.pattern,row.match_type,row.field)) await database.prepare("INSERT INTO auto_tag_rules(user_id,tag_id,pattern,match_type,field) VALUES(?,?,?,?,?)").run(uid,tagId,row.pattern,row.match_type,row.field); } } }
+        const tagIds = new Map<string, number>(), uuidRemap = new Map<string, string>();
+        const remapUuids = (value: unknown) => uuidRemap.size && value ? JSON.parse([...uuidRemap].reduce((text, [from, to]) => text.replaceAll(from, to), JSON.stringify(value))) : value;
+        if (selected.has("profile.tags")) { const savedVisibility=(await database.prepare("SELECT value FROM user_settings WHERE user_id=? AND key=?").get(uid,TAG_FILTER_VISIBILITY_SETTING) as any)?.value, hiddenTagUuids=state.plan!.strategy==="replace"?new Set<string>():parseHiddenFilterTagUuids(savedVisibility); if (state.plan!.strategy === "replace") { await database.prepare("DELETE FROM notification_preferences WHERE user_id=? AND kind='tag_rule' AND source_id<>''").run(uid); await database.prepare("DELETE FROM tags WHERE user_id=?").run(uid); } for (const row of get("profile.tags") ?? []) { let tagId = await mappedObject("tag",row.uuid,uid) ?? (await database.prepare("SELECT id FROM tags WHERE user_id=? AND (portable_uuid=? OR name=? COLLATE NOCASE) LIMIT 1").get(uid,row.uuid,row.name) as any)?.id; if (!tagId) tagId=Number((await database.prepare("INSERT INTO tags(name,color,filter_only,user_id,portable_uuid) VALUES(?,?,?,?,?) RETURNING id").run(String(row.name),String(row.color||"#7c5cff"),row.filterOnly?1:0,uid,await unusedUuid("tags",row.uuid))).lastInsertRowid); else await database.prepare("UPDATE tags SET name=?,color=?,filter_only=? WHERE id=? AND user_id=?").run(row.name,row.color,row.filterOnly?1:0,tagId,uid); const localUuid=(await database.prepare("SELECT portable_uuid FROM tags WHERE id=?").get(tagId) as { portable_uuid: string }).portable_uuid; if(localUuid!==row.uuid) uuidRemap.set(row.uuid,localUuid); if(Object.hasOwn(row,"hiddenFromFilters")) row.hiddenFromFilters?hiddenTagUuids.add(localUuid):hiddenTagUuids.delete(localUuid); saveMapping(`tag:${uid}`,row.uuid,tagId); tagIds.set(row.uuid,tagId); for (const channelId of row.channels??[]) { await ensureChannel({channel_id:channelId}); await database.prepare("INSERT OR IGNORE INTO channel_tags(channel_id,tag_id) VALUES(?,?)").run(channelId,tagId); } for (const videoId of row.videos??[]) if (knownVideoIds.has(videoId)) await database.prepare("INSERT INTO video_tags(video_id,tag_id,source) VALUES(?,?,'manual') ON CONFLICT(video_id,tag_id) DO UPDATE SET source='manual'").run(videoId,tagId); } await database.prepare("INSERT INTO user_settings(user_id,key,value) VALUES(?,?,?) ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value").run(uid,TAG_FILTER_VISIBILITY_SETTING,serializeHiddenFilterTagUuids(hiddenTagUuids)); }
+        if (selected.has("profile.rules")) { if (state.plan!.strategy === "replace") { await database.prepare("DELETE FROM notification_preferences WHERE user_id=? AND kind='tag_rule' AND source_id<>''").run(uid); await database.prepare("DELETE FROM auto_tag_rules WHERE user_id=?").run(uid); } for (const row of get("profile.rules") ?? []) { if (row.type==="auto-tag") { const tagId=tagIds.get(row.tag_uuid)??await mappedObject("tag",row.tag_uuid,uid); if (tagId && !await database.prepare("SELECT 1 FROM auto_tag_rules WHERE user_id=? AND tag_id=? AND lower(pattern)=lower(?) AND match_type=? AND field=?").get(uid,tagId,row.pattern,row.match_type,row.field)) await database.prepare("INSERT INTO auto_tag_rules(user_id,tag_id,pattern,match_type,field) VALUES(?,?,?,?,?)").run(uid,tagId,row.pattern,row.match_type,row.field); } } }
         if (selected.has("profile.playlists")) {
           if (state.plan!.strategy === "replace") await database.prepare("DELETE FROM user_playlists WHERE user_id=?").run(uid);
           for (const row of get("profile.playlists") ?? []) {
-            let playlistId=await mappedObject(state.manifest.sourceInstallationId,"playlist",row.uuid)??(await database.prepare("SELECT id FROM user_playlists WHERE portable_uuid=?").get(row.uuid) as any)?.id;
+            let playlistId=await mappedObject("playlist",row.uuid,uid)??(await database.prepare("SELECT id FROM user_playlists WHERE portable_uuid=? AND user_id=?").get(row.uuid,uid) as any)?.id;
             const existing = playlistId ? await database.prepare("SELECT offline_policy, download_quality FROM user_playlists WHERE id=? AND user_id=?")
               .get(playlistId,uid) as { offline_policy: string; download_quality: DownloadQuality | null } | null : null;
             const offlinePolicy=["none","download","keep"].includes(row.offlinePolicy)?row.offlinePolicy:(existing?.offline_policy??"none");
             const downloadQuality = Object.hasOwn(row, "downloadQuality")
               ? (isDownloadQuality(row.downloadQuality) ? row.downloadQuality : null)
               : (existing?.download_quality ?? null);
-            if (!playlistId) playlistId=Number((await database.prepare("INSERT INTO user_playlists(name,icon,sort_order,created_at,user_id,portable_uuid,offline_policy,download_quality) VALUES(?,?,?,?,?,?,?,?) RETURNING id").run(row.name,row.icon??"ListMusic",row.order??0,row.createdAt??new Date().toISOString(),uid,row.uuid,offlinePolicy,downloadQuality)).lastInsertRowid);
+            if (!playlistId) playlistId=Number((await database.prepare("INSERT INTO user_playlists(name,icon,sort_order,created_at,user_id,portable_uuid,offline_policy,download_quality) VALUES(?,?,?,?,?,?,?,?) RETURNING id").run(row.name,row.icon??"ListMusic",row.order??0,row.createdAt??new Date().toISOString(),uid,await unusedUuid("user_playlists",row.uuid),offlinePolicy,downloadQuality)).lastInsertRowid);
             else await database.prepare("UPDATE user_playlists SET name=?,icon=?,sort_order=?,offline_policy=?,download_quality=? WHERE id=? AND user_id=?").run(row.name,row.icon,row.order,offlinePolicy,downloadQuality,playlistId,uid);
-            await saveMapping(state.manifest.sourceInstallationId,"playlist",row.uuid,playlistId);
+            const localUuid=(await database.prepare("SELECT portable_uuid FROM user_playlists WHERE id=?").get(playlistId) as { portable_uuid: string }).portable_uuid; if(localUuid!==row.uuid) uuidRemap.set(row.uuid,localUuid);
+            saveMapping(`playlist:${uid}`,row.uuid,playlistId);
             for (const [videoIndex,video] of (row.videos??[]).entries()) if (knownVideoIds.has(video.video_id)) await database.prepare("INSERT OR IGNORE INTO user_playlist_videos(playlist_id,video_id,added_at,position) VALUES(?,?,?,?)").run(playlistId,video.video_id,video.added_at??new Date().toISOString(),video.position??videoIndex);
             for (const rule of row.rules??[]) if (!await database.prepare("SELECT 1 FROM user_playlist_rules WHERE playlist_id=? AND lower(pattern)=lower(?) AND match_type=? AND field=?").get(playlistId,rule.pattern,rule.match_type,rule.field)) await database.prepare("INSERT INTO user_playlist_rules(playlist_id,pattern,match_type,field) VALUES(?,?,?,?)").run(playlistId,rule.pattern,rule.match_type,rule.field);
           }
         }
+        // After tags and playlists, so the config points at this profile's own copies.
+        if (selected.has("profile.feed-builder")) { const doc = remapUuids(get("profile.feed-builder")); if (doc && typeof doc === "object") { const config = normalizeFeedBuilderConfig(doc, Number((doc as any).revision) || 0); await database.prepare("INSERT INTO user_feed_configs(user_id,revision,config_json,updated_at) VALUES(?,?,?,datetime('now')) ON CONFLICT(user_id) DO UPDATE SET revision=excluded.revision,config_json=excluded.config_json,updated_at=excluded.updated_at").run(uid, config.revision, JSON.stringify({ ...config, revision: undefined })); } else if (state.plan!.strategy === "replace") await database.prepare("DELETE FROM user_feed_configs WHERE user_id=?").run(uid); }
         if (selected.has("profile.video-state")) {
           if (state.plan!.strategy === "replace") await database.prepare("DELETE FROM user_videos WHERE user_id=?").run(uid);
           const rows: unknown[][] = [];
           for (const row of get("profile.video-state") ?? []) {
             if (!knownVideoIds.has(row.video_id)) continue;
-            const playbackContext = await restorePlaybackContext(uid, row.playbackContext, tagIds);
+            const playbackContext = await restorePlaybackContext(uid, row.playbackContext?.kind === "user-playlist" ? remapUuids(row.playbackContext) : row.playbackContext, tagIds);
             rows.push([uid, row.video_id, row.status ?? "inbox", row.bucket ?? null, row.queued_at ?? null, row.show_from ?? null, row.watch_position ?? null, row.watch_duration ?? null, row.watched ?? null, row.liked ?? null, playbackContext ? JSON.stringify(playbackContext) : null]);
           }
           for (const batch of chunks(rows)) await database.prepare(`INSERT INTO user_videos(user_id,video_id,status,bucket,queued_at,show_from,watch_position,watch_duration,watched,liked,playback_context_json) VALUES ${batch.map(() => "(?,?,?,?,?,?,?,?,?,?,?)").join(",")}
@@ -595,10 +611,14 @@ export async function commitPortableRestore(adminId: number, id: string, revisio
         if (selected.has("profile.bookmarks")) {
           if (state.plan!.strategy === "replace") await database.prepare("DELETE FROM bookmarks WHERE user_id=?").run(uid);
           const rows: unknown[][] = [];
+          const stored = await database.prepare("SELECT portable_uuid,user_id,video_id,position_seconds FROM bookmarks").all() as Array<{ portable_uuid: string; user_id: number; video_id: string; position_seconds: number }>;
+          const foreign = new Set(stored.filter((row) => row.user_id !== uid).map((row) => row.portable_uuid));
+          const own = new Set(stored.filter((row) => row.user_id === uid).map((row) => `${row.video_id}@${row.position_seconds}`));
           for (const row of get("profile.bookmarks") ?? []) {
             const position = Number(row.position_seconds);
             if (typeof row.video_id !== "string" || !Number.isFinite(position) || position < 0 || !knownVideoIds.has(row.video_id)) { counts.skipped++; continue; }
-            const uuid = typeof row.uuid === "string" && UUID.test(row.uuid) ? row.uuid : crypto.randomUUID();
+            if (foreign.has(row.uuid) && own.has(`${row.video_id}@${position}`)) { counts.skipped++; continue; }
+            const uuid = typeof row.uuid === "string" && UUID.test(row.uuid) && !foreign.has(row.uuid) ? row.uuid : crypto.randomUUID();
             rows.push([uuid, uid, row.video_id, Math.min(position, 1_000_000_000), String(row.description ?? "").slice(0, 2000), row.created_at ?? new Date().toISOString(), row.updated_at ?? row.created_at ?? new Date().toISOString()]);
           }
           for (const batch of chunks(rows)) await database.prepare(`INSERT INTO bookmarks(portable_uuid,user_id,video_id,position_seconds,description,created_at,updated_at) VALUES ${batch.map(() => "(?,?,?,?,?,?,?)").join(",")}

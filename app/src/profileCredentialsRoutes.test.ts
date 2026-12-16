@@ -42,6 +42,12 @@ describe("per-profile credential routes", () => {
     expect(result.passwordChangeVerified).toBe(true);
   });
 
+  test("a new password signs out every other session", () => {
+    expect(result.ownSessionKept).toBe(true);
+    expect(result.otherSessionKept).toBe(false);
+    expect(result.resetSessionKept).toBe(false);
+  });
+
   test("lets only an administrator hide other profiles from the authenticated picker", () => {
     expect(result.visibilityUpdateStatus).toBe(200);
     expect(result.visibilityConfigured).toBe(true);

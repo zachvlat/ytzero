@@ -156,6 +156,63 @@ describe("portable backup classification and restore", () => {
     }
   });
 
+  test("restores stay inside the target profile, also when repeated in replace mode", async () => {
+    const addUser = (name: string, child = 0) => db.prepare("INSERT INTO users(name,sort_order,portable_uuid,is_child) VALUES(?,90,?,?) RETURNING id,portable_uuid").get(name, crypto.randomUUID(), child) as { id: number; portable_uuid: string };
+    const a = addUser("Restore A", 1), b = addUser("Restore B");
+    db.prepare("INSERT INTO channels(channel_id,title,url) VALUES('UCrestore','Restore','')").run();
+    db.prepare("INSERT INTO videos(video_id,channel_id,title) VALUES('restore0001','UCrestore','Restore video')").run();
+    const tag = db.prepare("INSERT INTO tags(name,color,user_id,portable_uuid) VALUES('Mine','#fff',?,?) RETURNING id,portable_uuid").get(a.id, crypto.randomUUID()) as { id: number; portable_uuid: string };
+    db.prepare("INSERT INTO channel_tags(channel_id,tag_id) VALUES('UCrestore',?)").run(tag.id);
+    const playlist = db.prepare("INSERT INTO user_playlists(name,sort_order,user_id,portable_uuid) VALUES('List',0,?,?) RETURNING id").get(a.id, crypto.randomUUID()) as { id: number };
+    db.prepare("INSERT INTO user_playlist_videos(playlist_id,video_id,position) VALUES(?,'restore0001',0)").run(playlist.id);
+    db.prepare("INSERT INTO bookmarks(portable_uuid,user_id,video_id,position_seconds,description) VALUES(?,?,'restore0001',5,'A')").run(crypto.randomUUID(), a.id);
+    db.prepare("INSERT INTO user_feed_configs(user_id,revision,config_json) VALUES(?,1,?)").run(a.id, JSON.stringify({ recipes: [{ id: "r1", name: "Recipe", enabled: true, sourceMode: "selected", include: { tagUuids: [tag.portable_uuid] } }] }));
+    db.prepare("INSERT INTO download_rules(portable_uuid,user_id,name,channel_ids_json) VALUES(?,?,'Rule A','[\"UCrestore\"]')").run(crypto.randomUUID(), a.id);
+    const zip = await backup.createPortableBackup({ profiles: [a.portable_uuid], sections: ["profile.tags", "profile.playlists", "profile.bookmarks", "profile.feed-builder", "profile.downloads"] });
+    const restore = async (targetProfileId: number, strategy: "merge" | "replace") => {
+      const analyzed = await backup.analyzePortableBackup(1, zip);
+      const plan = await backup.planPortableRestore(1, analyzed.sessionId, { mappings: { [a.portable_uuid]: { action: "merge", targetProfileId } }, sections: analyzed.manifest.sections.map((section) => section.id), strategy });
+      await backup.commitPortableRestore(1, analyzed.sessionId, plan.planRevision);
+    };
+    const contents = (uid: number) => ({
+      tags: db.prepare("SELECT t.name, ct.channel_id FROM tags t LEFT JOIN channel_tags ct ON ct.tag_id=t.id WHERE t.user_id=?").all(uid),
+      playlists: db.prepare("SELECT p.name, pv.video_id FROM user_playlists p LEFT JOIN user_playlist_videos pv ON pv.playlist_id=p.id WHERE p.user_id=?").all(uid),
+      bookmarks: db.prepare("SELECT video_id, position_seconds, description FROM bookmarks WHERE user_id=?").all(uid),
+      rules: db.prepare("SELECT name FROM download_rules WHERE user_id=?").all(uid),
+    });
+    const expected = {
+      tags: [{ name: "Mine", channel_id: "UCrestore" }], playlists: [{ name: "List", video_id: "restore0001" }],
+      bookmarks: [{ video_id: "restore0001", position_seconds: 5, description: "A" }], rules: [{ name: "Rule A" }],
+    };
+    try {
+      for (const [target, strategy] of [[a.id, "replace"], [a.id, "replace"], [b.id, "merge"], [b.id, "merge"], [a.id, "merge"], [b.id, "merge"], [b.id, "replace"]] as const) {
+        await restore(target, strategy);
+        expect(contents(target)).toEqual(expected);
+        expect(contents(a.id)).toEqual(expected);
+      }
+      const bTag = db.prepare("SELECT portable_uuid FROM tags WHERE user_id=?").get(b.id) as { portable_uuid: string };
+      expect(bTag.portable_uuid).not.toBe(tag.portable_uuid);
+      expect((db.prepare("SELECT config_json FROM user_feed_configs WHERE user_id=?").get(b.id) as { config_json: string }).config_json).toContain(bTag.portable_uuid);
+
+      const primaryName = (db.prepare("SELECT name FROM users WHERE id=1").get() as { name: string }).name;
+      await restore(1, "merge");
+      expect(db.prepare("SELECT is_child FROM users WHERE id=1").get()).toEqual({ is_child: 0 });
+      db.prepare("UPDATE users SET name=? WHERE id=1").run(primaryName);
+      for (const table of ["tags", "user_playlists", "bookmarks", "download_rules"]) db.prepare(`DELETE FROM ${table} WHERE user_id=1 AND ${table === "bookmarks" ? "video_id='restore0001'" : "name IN ('Mine','List','Rule A')"}`).run();
+      db.prepare("DELETE FROM user_feed_configs WHERE user_id=1").run();
+    } finally {
+      db.prepare("DELETE FROM users WHERE id IN (?,?)").run(a.id, b.id);
+      db.prepare("DELETE FROM channels WHERE channel_id='UCrestore'").run();
+    }
+  });
+
+  test("refuses to export an archive that restore would reject", async () => {
+    const limit = backup.BACKUP_LIMITS.compressedBytes;
+    backup.BACKUP_LIMITS.compressedBytes = 100;
+    try { await expect(backup.createPortableBackup({ preset: "configuration" })).rejects.toThrow("too large to restore"); }
+    finally { backup.BACKUP_LIMITS.compressedBytes = limit; }
+  });
+
   test("excludes public-share policy and bearer links", async () => {
     const token = "PUBLIC_SHARE_TOKEN_SENTINEL_1234567890";
     const timestamp = "PUBLIC_SHARE_POLICY_SENTINEL";

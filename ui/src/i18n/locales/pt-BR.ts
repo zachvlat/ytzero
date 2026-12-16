@@ -1466,7 +1466,7 @@ export const ptBR: Locale = {
     "importTakeoutHint": "Importar assinaturas NewPipe ou dados do Google Takeout.",
     "importPageDescription": "Envie uma exportação e, em seguida, reveja o que será adicionado.",
     "importUploadTitle": "Soltar uma exportação NewPipe ou Takeout aqui",
-    "importUploadDescription": "Suporta NewPipe JSON e Takeout ZIP, CSV, JSON ou HTML.",
+    "importUploadDescription": "Suporta NewPipe JSON e Takeout ZIP, CSV, JSON ou HTML. Máximo de 128 MB.",
     "importChooseFiles": "Escolher arquivos",
     "importAnalyzing": "A ler a exportação...",
     "importSubscriptionsSection": "Subscrições de canais",

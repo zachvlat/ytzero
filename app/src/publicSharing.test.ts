@@ -21,7 +21,7 @@ if (process.env[ISOLATION_FLAG] !== "1") {
   const { db } = await import("./db");
   const { ensureAccessControl } = await import("./accessControl");
   const sharing = await import("./publicSharing");
-  const { createPublicShareRouter, PublicShareMediaLimiter, PublicShareRateLimiter } = await import("./routes/publicShareRoutes");
+  const { createPublicShareRouter, publicShareClientAddress, PublicShareMediaLimiter, PublicShareRateLimiter } = await import("./routes/publicShareRoutes");
 
   await ensureAccessControl();
 
@@ -57,6 +57,26 @@ if (process.env[ISOLATION_FLAG] !== "1") {
       expect(await sharing.resolvePublicShare(share.token)).toBeNull();
       db.prepare("UPDATE videos SET is_private=0 WHERE video_id='public001'").run();
       expect(await sharing.resolvePublicShare(share.token)).not.toBeNull();
+    });
+
+    test("a role from the identity provider can publish, and the link follows that role", async () => {
+      const userId = Number(db.prepare("INSERT INTO users(name) VALUES('Mapped publisher')").run().lastInsertRowid);
+      db.prepare("INSERT INTO user_channels(user_id,channel_id,followed) VALUES(?,'UCshare',1)").run(userId);
+      const groupId = Number(db.prepare("INSERT INTO permission_groups(portable_uuid,name,is_system,sort_order) VALUES('role-publisher','Publishers',0,50)").run().lastInsertRowid);
+      db.prepare("INSERT INTO permission_group_permissions(group_id,permission,allowed) VALUES(?,'public_sharing',1)").run(groupId);
+      const share = await sharing.createPublicShare(userId, "video", "public001", "role-publisher");
+      expect(await sharing.resolvePublicShare(share.token)).not.toBeNull();
+      db.prepare("DELETE FROM permission_group_permissions WHERE group_id=?").run(groupId);
+      expect(await sharing.resolvePublicShare(share.token)).toBeNull();
+      db.prepare("DELETE FROM users WHERE id=?").run(userId);
+    });
+
+    test("rate limiting ignores forged addresses", () => {
+      expect(publicShareClientAddress("203.0.113.9", "1.2.3.4")).toBe("203.0.113.9");
+      expect(publicShareClientAddress("172.18.0.2", "1.2.3.4, 203.0.113.9")).toBe("203.0.113.9");
+      expect(publicShareClientAddress("172.18.0.2", "203.0.113.9, 10.0.0.4")).toBe("203.0.113.9");
+      expect(publicShareClientAddress("192.168.1.20", undefined)).toBe("192.168.1.20");
+      expect(publicShareClientAddress(undefined, "1.2.3.4")).toBe("unknown");
     });
 
     test("suspends and restores a non-admin link with permission and ownership", async () => {

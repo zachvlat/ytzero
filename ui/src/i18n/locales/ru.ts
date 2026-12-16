@@ -1466,7 +1466,7 @@ export const ru: Locale = {
     "importTakeoutHint": "Импорт подписок NewPipe или данных Google Takeout.",
     "importPageDescription": "Загрузите экспорт, а затем просмотрите, что будет добавлено.",
     "importUploadTitle": "Откажитесь от экспорта NewPipe или Takeout",
-    "importUploadDescription": "Поддерживает NewPipe JSON и Takeout ZIP, CSV, JSON или HTML.",
+    "importUploadDescription": "Поддерживает NewPipe JSON и Takeout ZIP, CSV, JSON или HTML. Не более 128 МБ.",
     "importChooseFiles": "Выберите файлы",
     "importAnalyzing": "Читать экспорт...",
     "importSubscriptionsSection": "Подписка на канал",

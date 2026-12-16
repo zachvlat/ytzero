@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { sqliteCreateIndexToPostgres, sqliteCreateTableToPostgres } from "./postgresMigration";
+import { hashKeyRows, sqliteCreateIndexToPostgres, sqliteCreateTableToPostgres } from "./postgresMigration";
+
+test("key checksum ignores the sort order of the database but not the data", () => {
+  const bytes = [{ id: "Ab" }, { id: "aB" }, { id: "b_" }], locale = [{ id: "aB" }, { id: "Ab" }, { id: "b_" }];
+  expect(hashKeyRows(bytes, ["id"])).toBe(hashKeyRows(locale, ["id"]));
+  expect(hashKeyRows(bytes, ["id"])).not.toBe(hashKeyRows(bytes.slice(1), ["id"]));
+});
 
 describe("SQLite to PostgreSQL schema translation", () => {
   test("translates identity, timestamps, blobs and real numbers", () => {
@@ -20,6 +26,10 @@ describe("SQLite to PostgreSQL schema translation", () => {
     expect(result).toContain("EXTRACT(HOUR FROM LOCALTIME)");
     expect(result).not.toContain("REFERENCES");
     expect(result).not.toContain("AUTOINCREMENT");
+  });
+
+  test("removes a foreign key over several columns as a whole", () => {
+    expect(sqliteCreateTableToPostgres("CREATE TABLE t (a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES other(a, b) ON DELETE CASCADE)")).toBe("CREATE TABLE t (a TEXT, b TEXT)");
   });
 
   test("removes SQLite-only collation and IF NOT EXISTS", () => {

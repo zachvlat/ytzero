@@ -1,9 +1,10 @@
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, renameSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { configuredTimeZone, formatZonedTimestamp, zonedDayHour } from "./timeZone";
 
 const LOG_PATH = process.env.LOG_PATH ?? resolve(import.meta.dir, "../../data/logs/ytzero.log");
 const MAX_READ_BYTES = 512 * 1024;
+const KEEP_LOG_DAYS = 14;
 
 type LogLevel = "info" | "warn" | "error";
 export type LogStreamEvent = { line: string; size: number };
@@ -37,12 +38,24 @@ function archivePath(path: string, day: string) {
   return candidate;
 }
 
+function pruneArchives(path: string, currentDay: string) {
+  const ext = extname(path);
+  const prefix = `${basename(path, ext)}-`;
+  const oldest = new Date(Date.parse(currentDay) - KEEP_LOG_DAYS * 86_400_000).toISOString().slice(0, 10);
+  for (const name of readdirSync(dirname(path))) {
+    if (!name.startsWith(prefix) || !name.endsWith(ext)) continue;
+    const day = name.slice(prefix.length).match(/^(\d{4}-\d{2}-\d{2})(?:\.\d+)?\./)?.[1];
+    if (day && day < oldest) rmSync(join(dirname(path), name), { force: true });
+  }
+}
+
 /** Rotate before the first write of a new configured local day. */
 export function rotateDailyLog(path: string, currentDay: string, knownDay: string | null = null, timeZone = "UTC") {
   if (!existsSync(path)) return currentDay;
   const fileDay = knownDay ?? zonedDayHour(statSync(path).mtime, timeZone).day;
   if (fileDay === currentDay) return currentDay;
   renameSync(path, archivePath(path, fileDay));
+  pruneArchives(path, currentDay);
   return currentDay;
 }
 

@@ -1322,7 +1322,7 @@ export const hu: Locale = {
     importTakeoutHint: "Importálj NewPipe-feliratkozásokat vagy Google Takeout adatokat.",
     importPageDescription: "Töltsd fel az exportot, majd tekintsd át, mi kerül hozzáadásra.",
     importUploadTitle: "Húzz ide egy NewPipe- vagy Takeout-exportot",
-    importUploadDescription: "Támogatja a NewPipe JSON és a Takeout ZIP, CSV, JSON vagy HTML formátumokat.",
+    importUploadDescription: "Támogatja a NewPipe JSON és a Takeout ZIP, CSV, JSON vagy HTML formátumokat. Legfeljebb 128 MB.",
     importChooseFiles: "Fájlok kiválasztása",
     importAnalyzing: "Export beolvasása...",
     importSubscriptionsSection: "Csatorna-feliratkozások",

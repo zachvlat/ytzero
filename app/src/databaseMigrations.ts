@@ -559,6 +559,21 @@ export const DATABASE_MIGRATIONS: readonly DatabaseMigration[] = [
       { kind: "sql", statement: "UPDATE user_videos SET status = 'inbox' WHERE status = 'archived'" },
     ],
   },
+  {
+    version: 119,
+    name: "public-share-external-role",
+    schemaHashes: {
+      "app/src/schema.sql": "432d48feee430a4b5973d52ad9073d480639d4573fe4081fb0c14eff3e35c595",
+      "app/src/channelPostsSchema.sql": "70a7df33bf373524cf6cd0687e46d7987a7cd90a2619fd9586d12d6f940d45a5",
+      "app/src/tubeArchivistSchema.sql": "31e77b7af023276f38d1075b0a5a2197fef150513f010b90bab5909971871056",
+    },
+    sqlite: [
+      { kind: "add-column", table: "public_shares", column: "permission_group_uuid", definition: "TEXT" },
+    ],
+    postgres: [
+      { kind: "add-column", table: "public_shares", column: "permission_group_uuid", definition: "TEXT" },
+    ],
+  },
 ];
 
 function quoteIdentifier(identifier: string): string {

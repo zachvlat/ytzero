@@ -1378,7 +1378,7 @@ export const en = {
     importTakeoutHint: "Import NewPipe subscriptions or Google Takeout data.",
     importPageDescription: "Upload an export, then review what will be added.",
     importUploadTitle: "Drop a NewPipe or Takeout export here",
-    importUploadDescription: "Supports NewPipe JSON and Takeout ZIP, CSV, JSON or HTML.",
+    importUploadDescription: "Supports NewPipe JSON and Takeout ZIP, CSV, JSON or HTML. Up to 128 MB.",
     importChooseFiles: "Choose files",
     importAnalyzing: "Reading the export...",
     importSubscriptionsSection: "Channel subscriptions",

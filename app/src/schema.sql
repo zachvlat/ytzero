@@ -338,6 +338,7 @@ CREATE TABLE IF NOT EXISTS public_shares (
   allow_local_media INTEGER NOT NULL DEFAULT 0 CHECK (allow_local_media IN (0,1)),
   created_at        TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at        TEXT NOT NULL DEFAULT (datetime('now')),
+  permission_group_uuid TEXT,
   UNIQUE (owner_user_id, resource_type, resource_id)
 );
 CREATE INDEX IF NOT EXISTS idx_public_shares_owner ON public_shares(owner_user_id, created_at DESC);

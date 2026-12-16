@@ -1,9 +1,9 @@
 import { inflateRawSync } from "node:zlib";
 
 export const BACKUP_LIMITS = {
-  compressedBytes: 128 * 1024 * 1024,
+  compressedBytes: 127 * 1024 * 1024, // Bun refuses request bodies over 128 MB, multipart framing included
   uncompressedBytes: 512 * 1024 * 1024,
-  entryBytes: 64 * 1024 * 1024,
+  entryBytes: 127 * 1024 * 1024,
   entries: 2_000,
   records: 2_000_000,
 };

@@ -74,10 +74,17 @@ const revokedStatusBody = await (await api.request("http://localhost/auth/status
 const wrongChange = await api.request("http://localhost/auth/profile/password", {
   method: "PUT", headers: { Cookie: cookie, "Content-Type": "application/json" }, body: JSON.stringify({ current_password: "wrong", new_password: "new-password-123" }),
 });
+const otherDeviceCookie = `${AUTH_SESSION_COOKIE}=${await createSession(1, "profile")}`;
 const changed = await api.request("http://localhost/auth/profile/password", {
   method: "PUT", headers: { Cookie: cookie, "Content-Type": "application/json" }, body: JSON.stringify({ current_password: regeneratedCredential.password, new_password: "new-password-123" }),
 });
 const changedHash = (db.prepare("SELECT password_hash FROM users WHERE id = 1").get() as { password_hash: string }).password_hash;
+
+const signedIn = async (value: string) => (await api.request("http://localhost/profiles", { headers: { Cookie: value } })).status === 200;
+const ownSessionKept = await signedIn(cookie);
+const otherSessionKept = await signedIn(otherDeviceCookie);
+await api.request(`http://localhost/auth/per-profile/credentials/${delegate.id}`, { method: "POST", headers: { Cookie: cookie, "Content-Type": "application/json" }, body: "{}" });
+const resetSessionKept = await signedIn(delegateCookie);
 
 // Keep temporary passwords entirely inside the harness. Even derived values
 // from credentials must not cross the subprocess boundary through stdout.
@@ -119,5 +126,6 @@ console.log("RESULT " + JSON.stringify({
   revokedIsAdmin: revokedStatusBody.is_admin,
   wrongChangeStatus: wrongChange.status,
   changedStatus: changed.status,
+  ownSessionKept, otherSessionKept, resetSessionKept,
 }));
 db.close();

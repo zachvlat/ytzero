@@ -55,23 +55,60 @@ export async function createNotification(userId: number, kind: string, dedupeKey
   return created;
 }
 
+interface VideoNotification { dedupeKey: string; payload: Record<string, unknown>; target: string }
+
+/** One notification per (enabled profile, video), in batches. Returns how many are new. */
+async function notifyVideos(kind: NotificationCategory, sourceId: string, userIds: number[], videos: VideoNotification[]): Promise<number> {
+  if (videos.length === 0) return 0;
+  const enabled = await enabledUserIds(userIds, kind, sourceId);
+  const rows = videos.flatMap((video) => [...enabled].map((userId) => ({ userId, ...video })));
+  const byKey = new Map(videos.map((video) => [video.dedupeKey, video]));
+  const inserted: Array<{ user_id: number; dedupe_key: string }> = [];
+  for (const batch of chunks(rows)) {
+    inserted.push(...await database.prepare(`
+      INSERT INTO notifications (user_id, kind, dedupe_key, payload, target)
+      VALUES ${batch.map(() => "(?, ?, ?, ?, ?)").join(",")}
+      ON CONFLICT DO NOTHING
+      RETURNING user_id, dedupe_key
+    `).all<{ user_id: number; dedupe_key: string }>(
+      ...batch.flatMap((row) => [row.userId, kind, row.dedupeKey, JSON.stringify(row.payload), row.target]),
+    ));
+  }
+  if (inserted.length === 0) return 0;
+  publishAppEvent("notifications");
+  for (const row of inserted) {
+    const video = byKey.get(row.dedupe_key);
+    if (video) deliverNotificationInBackground(row.user_id, kind, video.payload, video.target);
+  }
+  return inserted.length;
+}
+
+interface VideoDetails { video_id: string; channel_id: string; title: string; thumbnail: string; channel_title: string; channel_thumbnail: string }
+
+async function videoDetails(videoIds: string[]): Promise<VideoDetails[]> {
+  const found = new Map<string, VideoDetails>();
+  for (const batch of chunks(videoIds)) {
+    const rows = await database.prepare(`
+      SELECT v.video_id, v.channel_id, v.title, v.thumbnail,
+             COALESCE(NULLIF(c.custom_title, ''), c.title) AS channel_title,
+             c.thumbnail AS channel_thumbnail
+      FROM videos v JOIN channels c ON c.channel_id = v.channel_id
+      WHERE v.video_id IN (${batch.map(() => "?").join(",")})
+    `).all<VideoDetails>(...batch);
+    for (const row of rows) found.set(row.video_id, row);
+  }
+  return [...new Set(videoIds)].flatMap((id) => found.get(id) ?? []);
+}
+
 export async function notifyFollowedPlaylistVideos(playlistId: string, videoIds: string[]): Promise<number> {
   if (videoIds.length === 0) return 0;
   const followers = await database.prepare("SELECT user_id FROM user_followed_playlists WHERE playlist_id = ?").all<{ user_id: number }>(playlistId);
   if (followers.length === 0) return 0;
   const playlist = await database.prepare("SELECT title FROM channel_playlists WHERE playlist_id = ?").get<{ title: string }>(playlistId);
-  const videoQuery = database.prepare(`
-    SELECT v.video_id, v.title, v.thumbnail,
-           COALESCE(NULLIF(c.custom_title, ''), c.title) AS channel_title,
-           c.thumbnail AS channel_thumbnail
-    FROM videos v JOIN channels c ON c.channel_id = v.channel_id
-    WHERE v.video_id = ?
-  `);
-  let created = 0;
-  for (const videoId of videoIds) {
-    const video = await videoQuery.get<{ video_id: string; title: string; thumbnail: string; channel_title: string; channel_thumbnail: string }>(videoId);
-    if (!video) continue;
-    const payload = {
+  return notifyVideos("playlist_video", playlistId, followers.map((row) => row.user_id), (await videoDetails(videoIds)).map((video) => ({
+    dedupeKey: `playlist_video:${playlistId}:${video.video_id}`,
+    target: `/watch/${video.video_id}/playlist/${playlistId}`,
+    payload: {
       videoId: video.video_id,
       videoTitle: video.title,
       thumbnail: video.thumbnail,
@@ -79,12 +116,8 @@ export async function notifyFollowedPlaylistVideos(playlistId: string, videoIds:
       playlistTitle: playlist?.title || "",
       channelTitle: video.channel_title,
       channelThumbnail: video.channel_thumbnail,
-    };
-    for (const follower of followers) {
-      if (await createNotification(follower.user_id, "playlist_video", `playlist_video:${playlistId}:${video.video_id}`, payload, `/watch/${video.video_id}/playlist/${playlistId}`, playlistId)) created++;
-    }
-  }
-  return created;
+    },
+  })));
 }
 
 export async function notifyChannelVideos(channelId: string, videoIds: string[]): Promise<number> {
@@ -92,54 +125,19 @@ export async function notifyChannelVideos(channelId: string, videoIds: string[])
   const followers = await database.prepare("SELECT user_id FROM user_channels WHERE channel_id=? AND followed=1")
     .all<{ user_id: number }>(channelId);
   if (followers.length === 0) return 0;
-  const channel = await database.prepare("SELECT COALESCE(NULLIF(custom_title, ''), title) AS title, thumbnail FROM channels WHERE channel_id=?")
-    .get<{ title: string; thumbnail: string }>(channelId);
-  const videos = new Map<string, { video_id: string; title: string; thumbnail: string }>();
-  for (const batch of chunks(videoIds)) {
-    const placeholders = batch.map(() => "?").join(",");
-    const rows = await database.prepare(`SELECT video_id,title,thumbnail FROM videos WHERE channel_id=? AND video_id IN (${placeholders})`)
-      .all<{ video_id: string; title: string; thumbnail: string }>(channelId, ...batch);
-    for (const video of rows) videos.set(video.video_id, video);
-  }
-  const enabled = await enabledUserIds(followers.map((row) => row.user_id), "channel_video", channelId);
-  if (enabled.size === 0) return 0;
-  const kind = "channel_video";
-  const rows: Array<{ userId: number; dedupeKey: string; payload: Record<string, unknown>; target: string }> = [];
-  for (const videoId of videoIds) {
-    const video = videos.get(videoId);
-    if (!video) continue;
-    const payload = {
+  const videos = (await videoDetails(videoIds)).filter((video) => video.channel_id === channelId);
+  return notifyVideos("channel_video", channelId, followers.map((row) => row.user_id), videos.map((video) => ({
+    dedupeKey: `channel_video:${channelId}:${video.video_id}`,
+    target: `/watch/${video.video_id}`,
+    payload: {
       videoId: video.video_id,
       videoTitle: video.title,
       thumbnail: video.thumbnail,
       channelId,
-      channelTitle: channel?.title || "",
-      channelThumbnail: channel?.thumbnail || "",
-    };
-    const dedupeKey = `channel_video:${channelId}:${video.video_id}`;
-    const target = `/watch/${video.video_id}`;
-    for (const userId of enabled) rows.push({ userId, dedupeKey, payload, target });
-  }
-  const deliveryByKey = new Map(rows.map((row) => [row.dedupeKey, { payload: row.payload, target: row.target }]));
-  const inserted: Array<{ user_id: number; dedupe_key: string }> = [];
-  for (const batch of chunks(rows)) {
-    const results = await database.prepare(`
-      INSERT INTO notifications (user_id, kind, dedupe_key, payload, target)
-      VALUES ${batch.map(() => "(?, ?, ?, ?, ?)").join(",")}
-      ON CONFLICT DO NOTHING
-      RETURNING user_id, dedupe_key
-    `).all<{ user_id: number; dedupe_key: string }>(
-      ...batch.flatMap((row) => [row.userId, kind, row.dedupeKey, JSON.stringify(row.payload), row.target]),
-    );
-    inserted.push(...results);
-  }
-  if (inserted.length === 0) return 0;
-  publishAppEvent("notifications");
-  for (const row of inserted) {
-    const delivery = deliveryByKey.get(row.dedupe_key);
-    if (delivery) deliverNotificationInBackground(row.user_id, kind, delivery.payload, delivery.target);
-  }
-  return inserted.length;
+      channelTitle: video.channel_title || "",
+      channelThumbnail: video.channel_thumbnail || "",
+    },
+  })));
 }
 
 export async function notifyDownloadFailed(videoId: string, error: string): Promise<number> {

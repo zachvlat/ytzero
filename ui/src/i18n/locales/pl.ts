@@ -1376,7 +1376,7 @@ export const pl: Locale = {
     importTakeoutHint: "Importuj subskrypcje NewPipe lub dane Google Takeout.",
     importPageDescription: "Wgraj eksport i sprawdź, co zostanie dodane.",
     importUploadTitle: "Upuść eksport NewPipe lub Google Takeout",
-    importUploadDescription: "Obsługuje JSON NewPipe oraz pliki ZIP, CSV, JSON i HTML z Takeout.",
+    importUploadDescription: "Obsługuje JSON NewPipe oraz pliki ZIP, CSV, JSON i HTML z Takeout. Maksymalnie 128 MB.",
     importChooseFiles: "Wybierz pliki",
     importAnalyzing: "Czytam eksport...",
     importSubscriptionsSection: "Subskrypcje kanałów",

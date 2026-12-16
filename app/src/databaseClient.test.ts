@@ -29,6 +29,20 @@ describe("PostgreSQL query compatibility", () => {
     await database.close();
   });
 
+  test("SQLite transactions started together all finish, also after one fails", async () => {
+    const database = new AsyncDatabaseClient("sqlite", ":memory:");
+    await database.exec("CREATE TABLE counter (n INTEGER); INSERT INTO counter VALUES (0)");
+    const add = database.transaction(async (fail: boolean) => {
+      const { n } = (await database.prepare("SELECT n FROM counter").get<{ n: number }>())!;
+      await database.prepare("UPDATE counter SET n = ?").run(n + 1);
+      if (fail) throw new Error("rolled back");
+    });
+    const results = await Promise.allSettled([add(false), add(true), add(false)]);
+    expect(results.map((result) => result.status)).toEqual(["fulfilled", "rejected", "fulfilled"]);
+    expect(await database.prepare("SELECT n FROM counter").get<{ n: number }>()).toEqual({ n: 2 });
+    await database.close();
+  });
+
   test("normalizes known PostgreSQL bigint result columns without changing text identifiers", () => {
     const query = postgresQuery("SELECT id, video_id FROM videos WHERE user_id = ?");
     expect(query).toContain("user_id = $1");

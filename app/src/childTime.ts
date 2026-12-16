@@ -238,11 +238,10 @@ export async function applyGrant(userId: number, grant: ChildGrant, videoId: str
   // another device), but never shrink extras that are already larger.
   const limit = childLimitSeconds(userId) ?? 0;
   const used = await usedSecondsToday(userId);
-  const current = (await database.prepare("SELECT extra_seconds FROM child_time_extras WHERE user_id = ? AND day = ?")
-    .get(userId, day) as { extra_seconds: number } | null)?.extra_seconds ?? 0;
-  const extra = Math.max(current + seconds, Math.round(used - limit + seconds));
+  const fromNow = Math.max(seconds, Math.round(used - limit + seconds));
+  // One statement, so two grants at the same moment add up.
   await database.prepare(
     `INSERT INTO child_time_extras (user_id, day, extra_seconds) VALUES (?, ?, ?)
-     ON CONFLICT(user_id, day) DO UPDATE SET extra_seconds = excluded.extra_seconds`
-  ).run(userId, day, extra);
+     ON CONFLICT(user_id, day) DO UPDATE SET extra_seconds = max(child_time_extras.extra_seconds + ?, excluded.extra_seconds)`
+  ).run(userId, day, fromNow, seconds);
 }
